@@ -12,6 +12,65 @@
 const PROVIDER_ID = 'zhixiaohang';
 const PROVIDER_NAME = '智小航';
 
+/** 上游没给上下文窗口时的兜底。 */
+const DEFAULT_CONTEXT_WINDOW = 128000;
+/** 上游没给输出上限时的兜底。 */
+const DEFAULT_MAX_TOKENS = 8192;
+
+/**
+ * 智小航上游接受的推理强度取值。
+ *
+ * 必须显式声明：宿主会在任何网络 I/O 之前，把请求的 reasoningEffort 对照模型的
+ * efforts 列表校验（DSH 的 resolveCallWithInfo），列表里没有就抛
+ * UNSUPPORTED_REASONING_EFFORT；完全不声明 reasoning 而宿主又带了 effort，
+ * 同样抛这个错 —— desktop profile 的默认模型就带 reasoningEffort: max。
+ *
+ * 取值与 PI-Desktop 版插件的 provider 声明一致：off 表示不发该字段，其余原样送给上游。
+ */
+const REASONING_EFFORTS = [
+  { id: 'off', name: '关闭' },
+  { id: 'low', name: '低' },
+  { id: 'medium', name: '中' },
+  { id: 'high', name: '高' },
+  { id: 'xhigh', name: '极高' },
+  { id: 'max', name: '最大' },
+];
+
+/**
+ * 把网关的一条模型条目翻译成 DSH 的 LlmResolvedModelInfo。
+ *
+ * 形状要严格照 DSH 的 normalizeModelInfo 校验，少一样就整条被拒：
+ *   - provider 必须等于注册的 provider id；
+ *   - id 必须等于被请求的模型 id，name 必须是非空字符串；
+ *   - 上下文窗口在 context.contextWindow（正整数），不是顶层 contextWindow；
+ *   - 输出上限在 defaultMaxTokens（正安全整数），不是顶层 maxTokens；
+ *   - inputModalities 只允许 'text' / 'image'。
+ * 漏掉 provider 会抛 INVALID_MODEL_INFO —— 这正是桩测试抓不到、只有真实宿主才暴露的。
+ */
+function toResolvedModel(provider, id, source) {
+  const src = source ?? {};
+  const window = Number.isInteger(src.context_window)
+    ? src.context_window
+    : Number.isInteger(src.contextWindow)
+      ? src.contextWindow
+      : DEFAULT_CONTEXT_WINDOW;
+  const cap = Number.isSafeInteger(src.max_tokens)
+    ? src.max_tokens
+    : Number.isSafeInteger(src.maxTokens)
+      ? src.maxTokens
+      : DEFAULT_MAX_TOKENS;
+  return {
+    provider,
+    id,
+    name: typeof src.name === 'string' && src.name.length > 0 ? src.name : id,
+    // 本插件只做文本翻译：toOpenAiMessages 会把内容块拍平成字符串，声明 image 会骗人。
+    inputModalities: ['text'],
+    context: { contextWindow: window > 0 ? window : DEFAULT_CONTEXT_WINDOW },
+    defaultMaxTokens: cap > 0 ? cap : DEFAULT_MAX_TOKENS,
+    reasoning: { efforts: REASONING_EFFORTS },
+  };
+}
+
 /** 网关不可达时给用户的可执行提示，而不是一句 "fetch failed"。 */
 function unreachableMessage(baseUrl, cause) {
   const reason = cause && cause.message ? cause.message : String(cause);
@@ -56,29 +115,26 @@ export class ZhixiaohangAdapter {
     return { maxRetries: 0 };
   }
 
-  /** 网关 /v1/models 原样透出，这里只补上宿主需要的字段。 */
-  async listModels() {
+  /** 网关 /v1/models 原样透出，这里翻译成宿主要的精确模型元数据。 */
+  async listModels(provider) {
     const res = await this.#fetch('/v1/models', { method: 'GET' });
     if (!res.ok) throw new Error(upstreamFailure(res.status, await res.text()));
     const payload = await res.json();
     const list = Array.isArray(payload?.data) ? payload.data : [];
-    return list.map((m) => ({
-      id: String(m.id),
-      name: String(m.id),
-      contextWindow: m.context_window ?? m.contextWindow ?? 128000,
-      maxTokens: m.max_tokens ?? m.maxTokens ?? 8192,
-      inputModalities: ['text'],
-    }));
+    return list.map((m) => toResolvedModel(provider ?? PROVIDER_ID, String(m.id), m));
   }
 
-  async resolveModel(_provider, id) {
-    const models = await this.listModels();
-    const hit = models.find((m) => m.id === id);
-    return hit ?? { id, name: id, contextWindow: 128000, maxTokens: 8192, inputModalities: ['text'] };
+  /**
+   * 宿主按 provider + id 要精确模型信息，这里必须回同一个 id、同一个 provider。
+   * 上游列表里没有的 id 也要作答（用户可能手填），所以给一份保守的兜底元数据。
+   */
+  async resolveModel(provider, id) {
+    const models = await this.listModels(provider);
+    return models.find((m) => m.id === id) ?? toResolvedModel(provider ?? PROVIDER_ID, id, {});
   }
 
-  async prepareCall(_provider, id) {
-    const model = await this.resolveModel(_provider, id);
+  async prepareCall(provider, id) {
+    const model = await this.resolveModel(provider, id);
     return { model, stream: (options) => this.stream(options) };
   }
 
@@ -99,6 +155,10 @@ export class ZhixiaohangAdapter {
       stream: true,
     };
     if (options.maxTokens) body.max_tokens = options.maxTokens;
+    // 推理强度原样透给上游；'off' 等价于不发该字段（与 PI 版插件的 off: null 映射一致）。
+    if (typeof options.reasoningEffort === 'string' && options.reasoningEffort !== 'off') {
+      body.reasoning_effort = options.reasoningEffort;
+    }
     if (typeof options.temperature === 'number') body.temperature = options.temperature;
     if (Array.isArray(options.stop) && options.stop.length) body.stop = options.stop;
     if (Array.isArray(options.tools) && options.tools.length) {
@@ -130,6 +190,13 @@ export class ZhixiaohangAdapter {
     const blockIndex = 0;
     let started = false;
     let finished = false;
+    /**
+     * 累积正文。
+     *
+     * 宿主的 block-end.block 才是权威内容：只发 text-delta、而 block-end 给空文本，
+     * 最终回答会是空串。实测 `dsh --profile headless` 的 final 事件就是 text: ""。
+     */
+    let assembled = '';
 
     try {
       for await (const delta of readOpenAiSse(res.body, signal)) {
@@ -138,13 +205,12 @@ export class ZhixiaohangAdapter {
           started = true;
         }
         const text = extractText(delta);
-        if (text) yield { type: 'text-delta', index: blockIndex, text };
+        if (text) {
+          assembled += text;
+          yield { type: 'text-delta', index: blockIndex, text };
+        }
         if (delta?.finish_reason) {
-          yield {
-            type: 'block-end',
-            index: blockIndex,
-            block: { type: 'text', text: '' },
-          };
+          yield { type: 'block-end', index: blockIndex, block: { type: 'text', text: assembled } };
           yield finishChunk(mapFinishReason(delta.finish_reason));
           finished = true;
           return;
@@ -157,7 +223,7 @@ export class ZhixiaohangAdapter {
 
     if (!started) yield { type: 'block-start', index: blockIndex, blockType: 'text' };
     if (!finished) {
-      yield { type: 'block-end', index: blockIndex, block: { type: 'text', text: '' } };
+      yield { type: 'block-end', index: blockIndex, block: { type: 'text', text: assembled } };
       yield finishChunk('stop');
     }
   }

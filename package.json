@@ -1,6 +1,6 @@
 {
   "name": "dsh-zhixiaohang-connect",
-  "version": "0.2.0",
+  "version": "0.2.2",
   "displayName": "智小航 Connect",
   "description": "在 DeepSeek Harness 里自带智小航（南航 token.nuaa.edu.cn）provider：进程内网关负责 28 RPM 排队、429 冷却重试、熔断、出站脱敏与校园网隧道，装完即用，不依赖其他应用。",
   "type": "module",

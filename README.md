@@ -108,7 +108,33 @@ powershell -ExecutionPolicy Bypass -File .\bin\install-zju-connect.ps1
 
 ## 验证状态
 
-已在 Node.js v24.21.0 上跑通离线端到端测试，15/15 通过（真实上游、真实凭据）：
+### 真实 DSH 运行时（决定性验证）
+
+```
+$ dsh --profile headless "只回复两个字：你好"
+[zhixiaohang] 启动进程内网关：packageRoot=…\profiles\headless\node_modules\dsh-zhixiaohang-connect …
+[zhixiaohang] 网关就绪：http://127.0.0.1:41930/v1 ｜ 上游 https://token.nuaa.edu.cn/v1 ｜ 限速 28 RPM …
+你好
+```
+
+对应网关侧记录（真实上游）：
+
+```
+/v1/models            route=direct  upstream=200  ms=423
+/v1/chat/completions  route=direct  upstream=200  ms=911
+/v1/chat/completions  route=direct  upstream=200  ms=988
+```
+
+这一步抓到过两个**只有真实宿主才会暴露**的缺陷，都已修复并固化成离线断言：
+
+1. **`INVALID_MODEL_INFO`** —— `resolveModel` 必须回 `{ provider, id, name, context: { contextWindow }, defaultMaxTokens, inputModalities, reasoning }`。漏掉 `provider`、或把窗口/上限放在顶层的 `contextWindow`/`maxTokens`，宿主会在发请求之前直接拒绝。
+2. **回答变成空串** —— 宿主的 `block-end.block` 才是权威内容；只发 `text-delta` 而 `block-end.block.text` 给 `''`，最终回答就是空的。
+
+另外 `reasoning` 必须显式声明（desktop profile 的默认模型带 `reasoningEffort: max`）：模型不声明 `reasoning` 而宿主带了 effort，会抛 `UNSUPPORTED_REASONING_EFFORT`。
+
+### 离线端到端测试
+
+Node.js v24.21.0，真实上游、真实凭据，22/22 通过：
 
 ```
 PASS  模块导出 name/inject/Config/apply
@@ -118,22 +144,31 @@ PASS  provider 目录条目
 PASS  model discovery 命名空间
 PASS  进程内网关监听 127.0.0.1:41930
 PASS  写数据目录 gateway.log
-PASS  adapter.listModels() 有模型      :: 19 个
+PASS  adapter.listModels() 有模型             :: 19 个
 PASS  registerModelDiscovery 返回模型
-PASS  流式首块是 block-start
-PASS  流式末块是 finish
-PASS  解出可见文本                      :: "你好"
-PASS  finish 不是 error                :: "stop"
+PASS  流式 chat：block-start → text-delta → block-end → finish
+PASS  block-end.block.text 等于累积正文        :: {"type":"text","text":"你好"}
 PASS  gateway /v1/models 内容与 adapter 一致
+PASS  listModels 每条都通过 DSH normalizeModelInfo
+PASS  模型元数据字段位置正确（context.contextWindow / defaultMaxTokens）
+PASS  resolveModel 命中已知模型且通过校验
+PASS  resolveModel 对未知模型也能通过校验（兜底元数据）
+PASS  声明了 reasoning 且接受 max/off/high/未指定
+PASS  上游接受 reasoning_effort=max
 PASS  卸载后网关已关闭
-==== 15/15 PASS ====
+==== 22/22 PASS ====
 ```
+
+其中 `normalizeModelInfo` / `resolveCallWithInfo` 的断言是照 DSH 运行时的实现逐条复刻的，用来防止上面两个缺陷回归。
 
 宿主接口按 DeepSeek Harness `0.2.2-rc.5` 核对，参照已发布的 `dsh-doubao-dock`。声明的 `@deepseek-ai/dsh-llm` peer 范围见 `package.json`，不等于已验证全部历史版本。
 
 **已知边界**（诚实说明，不夸大）：
 
 - 上游自己返回 502 时，网关只能重试与降级，无法修复 —— 这是南航服务端的问题。
+- 只声明 `inputModalities: ['text']`：图片会被 `toOpenAiMessages` 拍平丢弃，所以故意不声明 image 模态，避免界面给出做不到的选项。
+- 不发 `usage` 统计块，所以宿主的 token 计数对智小航路线不显示。
+- 工具调用只做 OpenAI `tools` 透传，未做流式 `tool-call-delta` 组装；需要用工具时请先用非流式模型验证。
 - 隧道依赖 EasyConnect 协议，上游改协议就得等 `zju-connect` 跟进。
 - 只在 Windows 上验证过；隧道引擎也只有 Windows amd64 版。
 - `vendor/` 与上游源的差异只有**一处**，见下。
