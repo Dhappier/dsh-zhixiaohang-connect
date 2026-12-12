@@ -65,6 +65,7 @@ DSH 的插件设置页会按插件声明的 schema 生成表单：
 | `modelCacheTtlMs` | `60000` | 模型列表缓存时长（毫秒） |
 | `models` | `[]` | 只暴露这些模型 id（留空 = 上游报什么显示什么）。上游实测报 19 个 |
 | `exposeProvider` | `true` | 是否在模型列表里注册「智小航」这组 provider。设 `false` = 只跑网关，供你自己配的 provider 条目指向本机端口 |
+| `accounts` | `[]` | 多账号：每号一个独立网关（独立端口、独立 28 RPM 窗口、独立 Key）。留空 = 用上面的单账号 |
 
 `studentId` / `password` / `apiKey` 带 `role('secret')`，设置页按密钥字段渲染。
 
@@ -79,6 +80,39 @@ http://127.0.0.1:41930/v1
 ```
 
 ⚠️ 本插件只带一个 Key（或 `apiKeys` 池），**不按每个请求的 `Authorization` 头选 Key** —— 多条 provider 条目指向同一个网关时会共用同一份 Key，宿主的 `apiKeyEnv` 在这种用法下不起作用。
+
+### 多账号（让每个号都真的用上）
+
+上游的限速**按 Key 计**，而网关**不采信请求头里的 `Authorization`** —— 它一律用自己配置里的那把 Key。所以在 PI 那套做法下（多条 provider 条目指向同一个网关、各自带不同的 Key），**实际只有一个号在工作，别的号在空转**（实测过：两条 provider 带的 Key 不同，但网关只发自己配置的那把，另一把从未被使用）。
+
+要让两个号都真的用上，就得**一个号一个网关**：
+
+```yaml
+- id: dsh-zhixiaohang-connect
+  config:
+    exposeProvider: false
+    accounts:
+      - name: 我自己
+        apiKey: sk-xxxxxxxx
+        gatewayPort: 41930
+      - name: 室友
+        apiKey: sk-yyyyyyyy
+        gatewayPort: 41931
+```
+
+再把宿主里自己配的 provider 条目分别指向不同端口：
+
+```yaml
+zxh:       baseURL: http://127.0.0.1:41930/v1
+cxy-zxh:   baseURL: http://127.0.0.1:41931/v1
+```
+
+每个账号因此得到**独立的 28 RPM 排队窗口**：一个号跑满不会挤到另一个号，上游也不会看到同一把 Key 被超发（学校那边看到的是「每个号各自在自己的限额内正常使用」）。
+
+- 校园网隧道**共用一条**，凭据取顶层的 `studentId` / `password` —— 隧道只解决「能不能连到 `token.nuaa.edu.cn`」，与用哪个号、哪把 Key 无关，所以**不需要每个号的密码**，只要每个号的 API Key。
+- 启动日志会逐个写明：`账号「我自己」就绪 → http://127.0.0.1:41930/v1 ｜ 独立限速 28 RPM`。
+- `/health` 的 `apiPool`（`total` / `lastUsed.label`）能看出每个网关用的是哪个号。
+- `accounts` 留空则退回单账号（顶层 `apiKey` + `gatewayPort`），旧行为不变。
 
 ### 数据目录
 
@@ -154,7 +188,7 @@ $ dsh --profile headless "只回复两个字：你好"
 
 ### 离线端到端测试
 
-Node.js v24.21.0，真实上游、真实凭据，**38/38 通过**（网关层 v1.7.0）：
+Node.js v24.21.0，真实上游、真实凭据，**46/46 通过**（网关层 v1.7.0）：
 
 ```
 PASS  模块导出 name/inject/Config/apply
@@ -191,8 +225,16 @@ PASS  tunnel.directFirst 可关
 PASS  /health 不回显 API Key 明文
 PASS  exposeProvider:false 只注册生命周期、不注册任何 provider
 PASS  exposeProvider:false 时网关照常启动（仍然可用）
+PASS  resolveAccountSpecs：一账号一份，过滤空 Key 与已禁用，端口按顺序
+PASS  resolveAccountSpecs：accounts 为空时退回单账号（旧行为不变）
+PASS  读到两个互不相同的 Key
+PASS  exposeProvider:false + 多账号：仍然不注册 provider
+PASS  两个账号各自一个网关、都在正常服务
+PASS  每个网关只挂自己那把 Key（不合并成一个池）
+PASS  两个网关分别使用 account_1 / account_2 槽位
+PASS  块配对完整（每个 block-start 都有同 index 的 block-end）
 PASS  卸载后网关已关闭
-==== 38/38 PASS ====
+==== 46/46 PASS ====
 ```
 
 ### 修复记录：模型列表卡住（v0.3.1）

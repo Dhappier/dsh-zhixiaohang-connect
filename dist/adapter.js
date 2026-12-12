@@ -256,32 +256,49 @@ export class ZhixiaohangAdapter {
       return;
     }
 
-    const blockIndex = 0;
-    let started = false;
-    let finished = false;
     /**
-     * 累积正文。
+     * 块编号：先出现的先编号。
      *
-     * 宿主的 block-end.block 才是权威内容：只发 text-delta、而 block-end 给空文本，
-     * 最终回答会是空串。实测 `dsh --profile headless` 的 final 事件就是 text: ""。
+     * 上游的推理模型会先吐 `reasoning_content`（思考），再吐 `content`（正文）；
+     * 也可能思考完就把 max_tokens 用光、一个字的正文都没有。两种情况都要如实转出去：
+     *   - 思考 → blockType 'reasoning' + reasoning-delta（DSH 原生会显示成思考块）
+     *   - 正文 → blockType 'text' + text-delta
+     * 宿主的 block-end.block 才是权威内容：只发 delta、block-end 给空文本会得到空回复。
      */
-    let assembled = '';
+    let nextIndex = 0;
+    let reasoning = null;
+    let textBlock = null;
 
     try {
       for await (const delta of readOpenAiSse(res.body, signal)) {
-        if (!started) {
-          yield { type: 'block-start', index: blockIndex, blockType: 'text' };
-          started = true;
+        const piece = extractReasoning(delta);
+        if (piece) {
+          if (!reasoning) {
+            reasoning = { index: nextIndex++, text: '' };
+            yield { type: 'block-start', index: reasoning.index, blockType: 'reasoning' };
+          }
+          reasoning.text += piece;
+          yield { type: 'reasoning-delta', index: reasoning.index, text: piece };
         }
+
         const text = extractText(delta);
         if (text) {
-          assembled += text;
-          yield { type: 'text-delta', index: blockIndex, text };
+          if (!textBlock) {
+            textBlock = { index: nextIndex++, text: '' };
+            yield { type: 'block-start', index: textBlock.index, blockType: 'text' };
+          }
+          textBlock.text += text;
+          yield { type: 'text-delta', index: textBlock.index, text };
         }
+
         if (delta?.finish_reason) {
-          yield { type: 'block-end', index: blockIndex, block: { type: 'text', text: assembled } };
+          if (reasoning) {
+            yield { type: 'block-end', index: reasoning.index, block: { type: 'reasoning', text: reasoning.text } };
+          }
+          if (textBlock) {
+            yield { type: 'block-end', index: textBlock.index, block: { type: 'text', text: textBlock.text } };
+          }
           yield finishChunk(mapFinishReason(delta.finish_reason));
-          finished = true;
           return;
         }
       }
@@ -290,11 +307,18 @@ export class ZhixiaohangAdapter {
       return;
     }
 
-    if (!started) yield { type: 'block-start', index: blockIndex, blockType: 'text' };
-    if (!finished) {
-      yield { type: 'block-end', index: blockIndex, block: { type: 'text', text: assembled } };
-      yield finishChunk('stop');
+    // 上游没给 finish_reason 就断流：也要把块收干净，否则宿主会一直等。
+    if (reasoning) {
+      yield { type: 'block-end', index: reasoning.index, block: { type: 'reasoning', text: reasoning.text } };
     }
+    if (!textBlock) {
+      // 一个正文字符都没有（例如思考就把预算用光）：仍然给一个空文本块，
+      // 保持 block-start → block-end 的配对，并让宿主明确看到它是空的。
+      textBlock = { index: nextIndex++, text: '' };
+      yield { type: 'block-start', index: textBlock.index, blockType: 'text' };
+    }
+    yield { type: 'block-end', index: textBlock.index, block: { type: 'text', text: textBlock.text } };
+    yield finishChunk('stop');
   }
 
   async #fetch(path, init) {
@@ -336,6 +360,23 @@ function mapFinishReason(reason) {
     default:
       return 'stop';
   }
+}
+
+/**
+ * 上游推理模型把「思考」放在 `reasoning_content`（有的网关写 `reasoning`），与正文
+ * `content` 分开。DSH 有原生的 reasoning 块，所以这里转成 reasoning-delta 而不是丢掉：
+ * 实测会出现「思考把 max_tokens 用光、正文一个字都没有」的回复，丢掉 reasoning 的话
+ * 用户屏幕上什么都没有。
+ */
+function extractReasoning(delta) {
+  const choice = delta?.choices?.[0];
+  if (!choice) return '';
+  const value = choice.delta?.reasoning_content ?? choice.delta?.reasoning;
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    return value.map((part) => (typeof part === 'string' ? part : part?.text ?? '')).join('');
+  }
+  return '';
 }
 
 function extractText(delta) {

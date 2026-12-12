@@ -67,6 +67,17 @@ export const Config = z.object({
     )
     .default([])
     .description('多后端 API Key 优先级列表：越靠前越优先，上游额度耗尽时自动切到下一个'),
+  accounts: z
+    .array(
+      z.object({
+        name: z.string().default('').description('备注名（如「我」「室友」），只用于日志'),
+        apiKey: z.string().default('').role('secret').description('这个号的智小航 API Key'),
+        gatewayPort: z.number().default(41930).description('这个号专属的本地网关端口'),
+        enabled: z.boolean().default(true).description('是否启用这个号'),
+      }),
+    )
+    .default([])
+    .description('多账号：每个号一个独立网关、独立 28 RPM 排队、独立 Key；留空则沿用上面的单账号配置'),
   baseUrl: z.string().default(DEFAULTS.baseUrl).description('智小航 API 根地址'),
   gatewayPort: z
     .number()
@@ -277,6 +288,36 @@ function createVpnAdapter(getTunnel, getConfig) {
   };
 }
 
+/**
+ * 把配置拆成「一个账号一份网关」的清单。
+ *
+ * - `accounts` 非空：每个启用的账号一份，各自带自己的 Key 与端口 —— 每个号都有
+ *   独立的 28 RPM 排队窗口，既不会互相挤，也不会让上游看到同一把 Key 被超发；
+ * - `accounts` 为空：退回单账号（顶层 apiKey + gatewayPort），行为与旧版一致。
+ */
+export function resolveAccountSpecs(config, basePort) {
+  const list = Array.isArray(config.accounts) ? config.accounts : [];
+  const usable = list.filter(
+    (entry) => entry && entry.enabled !== false && typeof entry.apiKey === 'string' && entry.apiKey.trim() !== '',
+  );
+  if (usable.length === 0) {
+    return [
+      {
+        id: 'legacy-primary',
+        name: '默认',
+        apiKey: typeof config.apiKey === 'string' ? config.apiKey.trim() : '',
+        gatewayPort: basePort,
+      },
+    ];
+  }
+  return usable.map((entry, index) => ({
+    id: `account_${index + 1}`,
+    name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : `账号 ${index + 1}`,
+    apiKey: entry.apiKey.trim(),
+    gatewayPort: Number.isFinite(entry.gatewayPort) ? Math.round(entry.gatewayPort) : basePort + index,
+  }));
+}
+
 /* --------------------------------------------------------------- 插件入口 */
 
 export function apply(ctx, config = {}) {
@@ -290,6 +331,7 @@ export function apply(ctx, config = {}) {
     config.apiKey,
     config.studentId,
     ...(Array.isArray(config.apiKeys) ? config.apiKeys.map((entry) => entry && entry.apiKey) : []),
+    ...(Array.isArray(config.accounts) ? config.accounts.map((entry) => entry && entry.apiKey) : []),
   ];
   const log = createLogger(dataDir, config.logLevel, secrets);
 
@@ -312,7 +354,7 @@ export function apply(ctx, config = {}) {
     models: Array.isArray(config.models) ? config.models : [],
   });
 
-  const state = { config: null, tunnel: null, gateway: null, port: null };
+  const state = { config: null, tunnel: null, port: null, instances: [] };
 
   const start = async () => {
     log('info', `启动进程内网关：packageRoot=${PACKAGE_ROOT} dataDir=${dataDir}`);
@@ -320,6 +362,10 @@ export function apply(ctx, config = {}) {
 
     for (const warning of state.config.warnings || []) log('info', `[config] ${warning}`);
 
+    /**
+     * 校园网隧道只解决「能不能连到 token.nuaa.edu.cn」，与用哪个号、哪把 Key 无关，
+     * 所以多账号共用一条隧道（凭据用顶层的 studentId / password）。
+     */
     state.tunnel = new TunnelManager({
       packageRoot: PACKAGE_ROOT,
       dataPath: dataDir,
@@ -328,26 +374,52 @@ export function apply(ctx, config = {}) {
       onPidChange: () => {},
     });
 
-    state.gateway = createGateway({
-      getConfig: () => state.config,
-      log: (message) => log('info', `[gateway] ${message}`),
-      tunnel: state.tunnel,
-      vpn: createVpnAdapter(() => state.tunnel, () => state.config),
-      dataPath: dataDir,
-    });
+    /**
+     * 每个账号一个独立网关：各自一把 Key、各自一个 28 RPM 排队窗口。
+     *
+     * 这一点不能省。上游按 Key 计限速，而请求头里的 Key 不被网关采信
+     * （网关一律用自己配置里的那把），所以「多个 provider 指向同一个网关」
+     * 实际在烧同一把 Key 的额度，别的号等于没被用上。
+     */
+    const specs = resolveAccountSpecs(config, configuredPort);
+    for (const spec of specs) {
+      // 空 Key 表示沿用配置文件里的那一个（旧用法），否则强制改用本账号的 Key。
+      const accountConfig = spec.apiKey
+        ? {
+            ...state.config,
+            apiKey: spec.apiKey,
+            apiKeys: [{ id: spec.id, label: spec.name, apiKey: spec.apiKey, enabled: true }],
+            activeApiKeys: [{ id: spec.id, label: spec.name, apiKey: spec.apiKey, priority: 1 }],
+          }
+        : state.config;
 
-    const candidates = Array.from({ length: PORT_CANDIDATE_COUNT }, (_, i) => configuredPort + i);
-    state.port = await state.gateway.listen(candidates);
+      const gateway = createGateway({
+        getConfig: () => accountConfig,
+        log: (message) => log('info', `[gateway:${spec.name}] ${message}`),
+        tunnel: state.tunnel,
+        vpn: createVpnAdapter(() => state.tunnel, () => accountConfig),
+        dataPath: dataDir,
+      });
+
+      const candidates = Array.from({ length: PORT_CANDIDATE_COUNT }, (_, i) => spec.gatewayPort + i);
+      const port = await gateway.listen(candidates);
+      if (port !== spec.gatewayPort) {
+        log('info', `账号「${spec.name}」的端口 ${spec.gatewayPort} 被占用，实际监听 ${port}`);
+      }
+      state.instances.push({ name: spec.name, id: spec.id, port, gateway });
+      log(
+        'info',
+        `账号「${spec.name}」就绪 → http://127.0.0.1:${port}/v1 ｜ 独立限速 ${accountConfig.rateLimit.rpm} RPM`,
+      );
+    }
+
+    state.port = state.instances[0] ? state.instances[0].port : configuredPort;
     adapter.baseUrl = `http://127.0.0.1:${state.port}`;
 
-    if (state.port !== configuredPort) {
-      log('info', `端口 ${configuredPort} 被占用，实际监听 ${state.port}`);
-    }
     log(
       'info',
-      `网关就绪：${adapter.baseUrl}/v1 ｜ 上游 ${state.config.baseUrl} ｜ ` +
-        `限速 ${state.config.rateLimit.rpm} RPM ｜ 隧道 ${state.config.tunnel.enabled ? '开' : '关'} ｜ ` +
-        `凭据：启用 ${Array.isArray(state.config.activeApiKeys) ? state.config.activeApiKeys.length : 0} 个 API Key、` +
+      `网关全部就绪：${state.instances.length} 个账号 ｜ 上游 ${state.config.baseUrl} ｜ ` +
+        `限速 ${state.config.rateLimit.rpm} RPM/账号 ｜ 隧道 ${state.config.tunnel.enabled ? '开' : '关'} ｜ ` +
         `学号 ${state.config.studentId ? '已配置' : '缺失'} ｜ ` +
         `模型白名单 ${Array.isArray(config.models) && config.models.length > 0 ? `${config.models.length} 项` : '未设置（透出上游全部）'}`,
     );
@@ -363,15 +435,15 @@ export function apply(ctx, config = {}) {
         log('debug', `停隧道失败：${error && error.message ? error.message : error}`);
       }
     }
-    if (state.gateway) {
+    for (const instance of state.instances) {
       try {
-        state.gateway.close();
+        instance.gateway.close();
       } catch (error) {
         log('debug', `关网关失败：${error && error.message ? error.message : error}`);
       }
     }
+    state.instances = [];
     state.tunnel = null;
-    state.gateway = null;
     state.port = null;
     log('info', '进程内网关已停止');
   };
@@ -420,7 +492,7 @@ export function apply(ctx, config = {}) {
         ctx.llm.registerModelDiscovery(settingsNs, async () => {
           // 启动最多等 10 秒：等不到就按「网关还没就绪」处理，绝不让宿主的模型列表一直转圈。
           await Promise.race([ready, new Promise((resolve) => setTimeout(resolve, 10_000))]);
-          if (!state.gateway) return [];
+          if (state.instances.length === 0) return [];
           try {
             const exposed = await adapter.listModels();
             log('info', `模型发现：向上游要了 1 次，暴露 ${exposed.length} 个模型${Array.isArray(config.models) && config.models.length > 0 ? '（受 models 白名单限制）' : ''}`);
