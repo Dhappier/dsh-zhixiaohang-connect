@@ -243,6 +243,7 @@ glm-5.3 / kimi-k3 / step-5 / … 各发 1 token     → 全部 HTTP 200 可用
 - 隧道依赖 EasyConnect 协议，上游改协议就得等 `zju-connect` 跟进。
 - 只在 Windows 上验证过；隧道引擎也只有 Windows amd64 版。
 - `vendor/` 与上游源的差异只有**一处**，见下。
+- **装了 modlens（`@liustack/modlens`）时会多出一组「智小航 (modlens vision)」**：它给「纯文本」provider 路由自动生成视觉变体。本插件只声明文本模态，所以会被它接管。不想要那组就写：`- id: modlens` → `config: { visionProvider: false }`（只关变体条目，不影响 modlens 的「粘贴图片直接识别」）。
 
 ## 与上游网关的差异
 
