@@ -12,10 +12,12 @@ const sanitize = require('./sanitize');
 const retryLib = require('./retry');
 const transport = require('./transport');
 const { detectSangforInterface, detectTunInterfaces } = require('./net-isolate');
-
+const { getActiveApiKeys } = require('./config');
+const responsesCompat = require('./responses-compat');
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const STREAM_FLUSH_THRESHOLD = 96 * 1024;
 const RECENT_REQUEST_LIMIT = 20;
+const MODEL_COMPAT_FALLBACK_TTL_MS = 30 * 60 * 1000;
 
 function isRecoverableTunnelError(error) {
   if (!error) return false;
@@ -95,6 +97,8 @@ function createGateway(options) {
   const log = typeof options.log === 'function' ? options.log : () => {};
   const tunnel = options.tunnel;
   const dataPath = typeof options.dataPath === 'string' ? options.dataPath : '';
+  const onProtocolBridge = typeof options.onProtocolBridge === 'function' ? options.onProtocolBridge : null;
+  const modelCompatTtlMs = Number(options.modelCompatTtlMs) > 0 ? Number(options.modelCompatTtlMs) : MODEL_COMPAT_FALLBACK_TTL_MS;
 
   const stats = {
     started: false,
@@ -109,12 +113,16 @@ function createGateway(options) {
     inputTooLongBlocked: 0,
     emptyStreamRetries: 0,
     tunnelRecoveries: 0,
+    responsesBridged: 0,
+    responsesFallbacks: 0,
+    apiKeyFailovers: 0,
+    apiPoolExhausted: 0,
     routes: { direct: 0, nic: 0, tunnel: 0 },
     lastProbe: null,
     lastRoute: null,
     lastError: '',
   };
-
+  let lastApiKeyUsed = null;
   // 上游熔断器全局共享冷却闸门（400/502/429/503 返回 circuit_open / blocked_until 时协同冷却，避免小请求继续撞墙续期）
   let circuitState = { blockedUntilMs: 0, code: '', type: '', lastMessage: '', updatedAt: 0 };
 
@@ -166,6 +174,89 @@ function createGateway(options) {
   let pacer = null;
   let routeCache = { at: 0, route: null };
   const agentCache = new Map();
+  // 零硬编码模型协议能力表：优先来自 GET /v1/models 的 model_info.inbound，
+  // 未刷新模型列表时由 POST /v1/responses 上游 404/405/501 no_route 自动学习并带 TTL 缓存。
+  const modelCompatMap = new Map();
+  const bridgedModels = new Map();
+  let lastBridge = null;
+
+  function normalizeModelKey(model) {
+    return typeof model === 'string' ? model.trim().toLowerCase() : '';
+  }
+
+  function updateModelCapabilitiesFromModelsPayload(text) {
+    const list = responsesCompat.parseModelsInbound(text);
+    if (!list.length) return 0;
+    const now = Date.now();
+    for (const item of list) {
+      const key = normalizeModelKey(item.id);
+      if (!key) continue;
+      modelCompatMap.set(key, {
+        id: item.id,
+        responses: Boolean(item.responses),
+        chat: Boolean(item.chat),
+        messages: Boolean(item.messages),
+        source: 'models',
+        updatedAt: now,
+      });
+    }
+    return list.length;
+  }
+
+  function markModelNoResponsesRoute(model) {
+    const clean = typeof model === 'string' ? model.trim() : '';
+    const key = normalizeModelKey(clean);
+    if (!key) return;
+    modelCompatMap.set(key, {
+      id: clean,
+      responses: false,
+      chat: true,
+      messages: false,
+      source: 'fallback_404',
+      updatedAt: Date.now(),
+    });
+  }
+
+  function lookupResponsesBridgeDecision(model) {
+    const key = normalizeModelKey(model);
+    if (!key) return null;
+    const entry = modelCompatMap.get(key);
+    if (!entry) return null;
+    if (entry.source === 'fallback_404' && (Date.now() - entry.updatedAt) > modelCompatTtlMs) {
+      modelCompatMap.delete(key);
+      return null;
+    }
+    if (entry.responses === false && entry.chat !== false) {
+      return {
+        reason: entry.source === 'models' ? 'models_inbound' : 'cached_no_route',
+        entry,
+      };
+    }
+    return null;
+  }
+
+  function recordProtocolBridge({ model, reason, upstreamStatus = 0 }) {
+    stats.responsesBridged += 1;
+    if (reason === 'fallback_404') stats.responsesFallbacks += 1;
+    const nowIso = new Date().toISOString();
+    const cleanModel = (typeof model === 'string' && model.trim()) ? model.trim() : 'unknown';
+    const key = normalizeModelKey(cleanModel) || 'unknown';
+    const prev = bridgedModels.get(key);
+    const modelCount = (prev ? prev.count : 0) + 1;
+    bridgedModels.set(key, { id: cleanModel, reason, count: modelCount, lastAt: nowIso });
+    lastBridge = {
+      at: nowIso,
+      model: cleanModel,
+      from: 'responses',
+      to: 'chat',
+      reason,
+      ...(upstreamStatus ? { upstreamStatus } : {}),
+      count: stats.responsesBridged,
+    };
+    if (onProtocolBridge) {
+      try { onProtocolBridge({ ...lastBridge, modelCount }); } catch { /* 提示回调异常不影响转发 */ }
+    }
+  }
 
   const config = () => getConfig();
 
@@ -231,22 +322,52 @@ function createGateway(options) {
     return { kind: 'tunnel', agent: tunnelAgent(), localAddress: null };
   }
 
+  function primaryProbeApiKey(cfg) {
+    const active = getActiveApiKeys(cfg);
+    return active[0] ? active[0].apiKey : (cfg.apiKey || '');
+  }
+
   /**
-   * 选路：先探测直连（有官方虚拟网卡就绑它），不在校园网才按需拉起私有隧道。
-   * 结论缓存 probe.cacheMs，避免每个请求都探测一次。
+   * 选路规则：
+   *  - directFirst=true（默认）：先直连测试；校园网直连可用即直连（有官方虚拟网卡就绑它），
+   *    直连不可用再自动走专属 VPN 隧道通道；结论缓存 probe.cacheMs，避免每个请求都探测一次。
+   *  - directFirst=false：跳过直连测试，直接走专属 VPN 隧道通道（仅隧道启动失败时兜底直连）。
    */
   async function resolveRoute({ forceTunnel = false } = {}) {
     const cfg = config();
     const nic = currentNic();
+    const directFirst = cfg.tunnel.directFirst !== false;
 
     if (forceTunnel) {
       const ok = await tunnel.ensureReady('forced by request');
       if (ok) {
+        const route = tunnelRoute();
+        routeCache = { at: Date.now(), route };
         stats.routes.tunnel += 1;
         stats.lastRoute = 'tunnel(forced)';
-        return tunnelRoute();
+        return route;
       }
       log(`forced tunnel unavailable: ${tunnel.status().lastError}`);
+    }
+
+    if (!directFirst && cfg.tunnel.enabled) {
+      if (tunnel.ready()) {
+        tunnel.touch();
+        const route = tunnelRoute();
+        routeCache = { at: Date.now(), route };
+        stats.routes.tunnel += 1;
+        stats.lastRoute = 'tunnel';
+        return route;
+      }
+      const ok = await tunnel.ensureReady('rule:tunnel-only');
+      if (ok) {
+        const route = tunnelRoute();
+        routeCache = { at: Date.now(), route };
+        stats.routes.tunnel += 1;
+        stats.lastRoute = 'tunnel';
+        return route;
+      }
+      log(`tunnel-only rule: tunnel unavailable (${tunnel.status().lastError}), falling back to direct`);
     }
 
     const fresh = routeCache.route && cfg.probe.cacheMs > 0 && (Date.now() - routeCache.at) < cfg.probe.cacheMs;
@@ -267,24 +388,32 @@ function createGateway(options) {
 
     const probe = await transport.probeEndpoint({
       baseUrl: cfg.baseUrl,
-      apiKey: cfg.apiKey,
+      apiKey: primaryProbeApiKey(cfg),
       timeoutMs: cfg.probe.timeoutMs,
       agent: directAgent(nic ? nic.address : null),
     });
-    stats.lastProbe = { ...probe, at: new Date().toISOString(), localAddress: nic ? nic.address : null };
+    const probeOffCampus = sanitize.looksOffCampus(probe.sample || '', cfg.sanitize);
+    const directUsable = Boolean(probe.ok && !probeOffCampus);
+    stats.lastProbe = {
+      ...probe,
+      directUsable,
+      offCampus: probeOffCampus,
+      at: new Date().toISOString(),
+      localAddress: nic ? nic.address : null,
+    };
 
-    if (probe.ok) {
+    if (directUsable) {
       const route = directRoute(nic);
       routeCache = { at: Date.now(), route };
       stats.routes[route.kind] += 1;
       stats.lastRoute = route.kind;
-      log(`probe: on-campus via ${route.kind}${route.localAddress ? ` (${route.localAddress})` : ''} — status ${probe.status}`);
+      log(`probe: direct usable via ${route.kind}${route.localAddress ? ` (${route.localAddress})` : ''} — status ${probe.status}`);
       return route;
     }
 
     // 上游返回非校园认证页的 HTTP 5xx（如 Nginx 502/504）：说明校内网关已直连可达，
     // 切勿误判为“不在校园网”去拉起 zju-connect，否则会导致隧道与直连反复横跳。
-    if (probe.serverError && !sanitize.looksOffCampus(probe.sample || '', cfg.sanitize)) {
+    if (probe.serverError && !probeOffCampus) {
       const route = directRoute(nic);
       const shortShift = Math.max(0, (cfg.probe.cacheMs || 0) - 5_000);
       routeCache = { at: Date.now() - shortShift, route };
@@ -294,9 +423,9 @@ function createGateway(options) {
       return route;
     }
 
-    log(`probe: off-campus (${probe.kind}${probe.error ? `/${probe.error}` : ''}, status ${probe.status})`);
+    log(`probe: direct unavailable (${probeOffCampus ? 'off-campus' : probe.kind}${probe.error ? `/${probe.error}` : ''}, status ${probe.status}) — switching to VPN tunnel`);
     if (cfg.tunnel.enabled) {
-      const ok = await tunnel.ensureReady(`probe:${probe.kind}`);
+      const ok = await tunnel.ensureReady(`probe:${probeOffCampus ? 'off-campus' : probe.kind}`);
       if (ok) {
         const route = tunnelRoute();
         routeCache = { at: Date.now(), route };
@@ -313,11 +442,12 @@ function createGateway(options) {
     return route;
   }
 
-  function buildUpstreamHeaders(req) {
+  function buildUpstreamHeaders(req, apiKeyOverride) {
     const cfg = config();
     const headers = transport.sanitizeRequestHeaders(req.headers);
     headers['accept-encoding'] = 'identity';
-    headers.authorization = `Bearer ${cfg.apiKey}`;
+    const resolvedKey = typeof apiKeyOverride === 'string' && apiKeyOverride ? apiKeyOverride : primaryProbeApiKey(cfg);
+    headers.authorization = `Bearer ${resolvedKey}`;
     if (!headers['content-type']) headers['content-type'] = 'application/json';
     headers['user-agent'] = 'zhixiaohang-guard/1.0 (+PI-Desktop)';
     return headers;
@@ -339,12 +469,13 @@ function createGateway(options) {
     ));
   }
 
-  function forwardBuffered(res, status, headers, buffer) {
+  function forwardBuffered(res, status, headers, buffer, extraHeaders = null) {
     if (res.writableEnded) return false;
     const outHeaders = {
       'content-type': headers['content-type'] || 'application/json; charset=utf-8',
       'cache-control': 'no-store',
       'content-length': String(buffer.length),
+      ...(extraHeaders || {}),
     };
     res.writeHead(status, outHeaders);
     res.end(buffer);
@@ -460,6 +591,96 @@ function createGateway(options) {
     });
   }
 
+  /**
+   * 桥接 SSE 转发：上游返回 Chat Completions SSE，实时转换为标准 OpenAI Responses SSE。
+   * 与 pumpStream 一样，在收到第一段有效正文/思考/工具调用之前先缓冲，确保 HTML / 空流仍可安全重试。
+   */
+  function pumpBridgedStream(upstreamRes, res, abort, { stripMarker = false, model = '', bridgeReason = '' } = {}) {
+    return new Promise((resolve) => {
+      const cleaner = stripMarker ? sanitize.createOutboundMarkerStreamCleaner() : null;
+      const adapter = responsesCompat.createChatToResponsesStreamAdapter({ model, cleaner });
+      let buffered = [];
+      let bufferedBytes = 0;
+      let sent = false;
+      let finished = false;
+
+      const finish = (result) => {
+        if (finished) return;
+        finished = true;
+        upstreamRes.removeListener('data', onData);
+        upstreamRes.removeListener('end', onEnd);
+        upstreamRes.removeListener('error', onError);
+        resolve(result);
+      };
+
+      const flush = () => {
+        if (sent || res.writableEnded) return;
+        sent = true;
+        res.writeHead(upstreamRes.statusCode || 200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'access-control-allow-origin': '*',
+          'cache-control': 'no-cache, no-store',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+          'x-zxh-protocol-bridge': 'responses->chat',
+          'x-zxh-bridge-reason': bridgeReason || 'compat',
+        });
+        for (const chunk of buffered) res.write(chunk);
+        buffered = [];
+        bufferedBytes = 0;
+      };
+
+      const emitEvents = (eventsText, hasContent) => {
+        if (!eventsText) return;
+        const outBuf = Buffer.from(eventsText, 'utf8');
+        if (!sent) {
+          buffered.push(outBuf);
+          bufferedBytes += outBuf.length;
+          if (hasContent || bufferedBytes >= STREAM_FLUSH_THRESHOLD) flush();
+          return;
+        }
+        if (!res.writableEnded) res.write(outBuf);
+      };
+
+      function onData(chunk) {
+        const step = adapter.push(chunk);
+        emitEvents(step.eventsText, step.hasContent);
+      }
+
+      function onEnd() {
+        const tail = adapter.end();
+        emitEvents(tail.eventsText, tail.hasContent);
+        if (!sent) {
+          if (tail.hasContent) {
+            flush();
+            if (!res.writableEnded) res.end();
+            finish({ sent: true, empty: false, sample: tail.sample.slice(0, 400) });
+            return;
+          }
+          finish({ sent: false, empty: true, sample: tail.sample.slice(0, 400) });
+          return;
+        }
+        if (!res.writableEnded) res.end();
+        finish({ sent: true, empty: false, sample: tail.sample.slice(0, 400) });
+      }
+
+      function onError(error) {
+        if (!sent) {
+          const sample = adapter.sample ? adapter.sample() : '';
+          finish({ sent: false, empty: true, sample: `${sample.slice(0, 200)} [${error && error.message}]` });
+          return;
+        }
+        if (!res.writableEnded) res.destroy(error);
+        finish({ sent: true, empty: false, sample: '' });
+      }
+
+      upstreamRes.on('data', onData);
+      upstreamRes.on('end', onEnd);
+      upstreamRes.on('error', onError);
+      if (abort.signal.aborted) onError(new Error('aborted'));
+    });
+  }
+
   async function handleExchange(req, res, ctx = {}) {
     const cfg = config();
     const url = req.url || '/';
@@ -526,11 +747,13 @@ function createGateway(options) {
     if (!pathname.startsWith('/v1/')) {
       return sendJson(res, 404, jsonError('not_found', `智小航网关不处理 ${pathname}`));
     }
-    if (!cfg.apiKey) {
-      return sendJson(res, 401, jsonError('missing_api_key',
-        '⚠️ 智小航：config.json 里 apiKey 为空，请填写智小航 API Key 后保存（插件会自动重载）'));
+    const activeKeys = getActiveApiKeys(cfg);
+    if (activeKeys.length === 0) {
+      const hasDisabled = Array.isArray(cfg.apiKeys) && cfg.apiKeys.length > 0;
+      return sendJson(res, 401, jsonError('missing_api_key', hasDisabled
+        ? '⚠️ 智小航：后端 API 列表中的所有 Key 均已禁用，请在配置面板至少启用一个后端 API Key'
+        : '⚠️ 智小航：尚未配置后端 API Key，请在配置面板添加至少一个智小航 API Key 后保存（插件会自动重载）'));
     }
-
     let body;
     try {
       body = await readRequestBody(req);
@@ -588,7 +811,59 @@ function createGateway(options) {
 
     const suffix = pathname.slice(3); // '/v1' 之后的部分，例如 '/chat/completions'
     const targetUrl = `${cfg.baseUrl}${suffix}${parsed.search}`;
-    const headers = buildUpstreamHeaders(req);
+    // 无状态按优先级轮询：每次新请求总是从第 1 优先级开始，绝不记忆上次哪把 Key 额度用尽
+    let apiKeyIndex = 0;
+    const currentApiEntry = () => activeKeys[apiKeyIndex];
+    const apiEntryDisplay = (entry) => (entry.label ? `#${entry.priority}(${entry.label})` : `#${entry.priority}`);
+    const headers = buildUpstreamHeaders(req, currentApiEntry().apiKey);
+    ctx.apiKeyPriority = currentApiEntry().priority;
+    ctx.apiKeyLabel = currentApiEntry().label || `#${currentApiEntry().priority}`;
+    const isResponsesPost = req.method === 'POST' && (pathname === '/v1/responses' || pathname === '/v1/responses/');
+    let parsedResponsesReq = null;
+    let requestedModel = '';
+    if (isResponsesPost && body.length > 0) {
+      try {
+        const parsedJson = JSON.parse(body.toString('utf8'));
+        if (parsedJson && typeof parsedJson === 'object' && !Array.isArray(parsedJson)) {
+          parsedResponsesReq = parsedJson;
+          if (typeof parsedJson.model === 'string') requestedModel = parsedJson.model.trim();
+        }
+      } catch { /* 保持原样透传给上游报错 */ }
+    }
+
+    let activeTargetUrl = targetUrl;
+    let activeBody = body;
+    let bridgedToChat = false;
+    let bridgeReason = '';
+    let bridgeFallbackAttempted = false;
+
+    const activateResponsesBridge = (reason, upstreamStatus = 0) => {
+      if (!parsedResponsesReq) return false;
+      let chatReq;
+      try {
+        chatReq = responsesCompat.convertResponsesRequestToChat(parsedResponsesReq);
+      } catch (err) {
+        log(`responses->chat convert failed for model=${requestedModel || 'unknown'}: ${err && err.message}`);
+        return false;
+      }
+      if (!chatReq) return false;
+      bridgedToChat = true;
+      bridgeReason = reason;
+      activeTargetUrl = `${cfg.baseUrl}/chat/completions${parsed.search}`;
+      activeBody = Buffer.from(JSON.stringify(chatReq), 'utf8');
+      if (requestedModel) ctx.model = requestedModel;
+      ctx.protocolBridge = { from: 'responses', to: 'chat', model: requestedModel || 'unknown', reason };
+      recordProtocolBridge({ model: requestedModel, reason, upstreamStatus });
+      log(`responses->chat bridge active: model=${requestedModel || 'unknown'} reason=${reason}`);
+      return true;
+    };
+
+    if (isResponsesPost && parsedResponsesReq) {
+      const decision = lookupResponsesBridgeDecision(requestedModel);
+      if (decision) {
+        activateResponsesBridge(decision.reason);
+      }
+    }
 
     let attempt429 = 0;
     let attemptCircuit = 0;
@@ -603,6 +878,11 @@ function createGateway(options) {
         const ready = await waitForCircuitCooldown(abort.signal, ctx);
         if (!ready) return undefined;
       }
+      const activeEntry = currentApiEntry();
+      headers.authorization = `Bearer ${activeEntry.apiKey}`;
+      ctx.apiKeyPriority = activeEntry.priority;
+      ctx.apiKeyLabel = activeEntry.label || `#${activeEntry.priority}`;
+
       const route = await resolveRoute({ forceTunnel: tunnelForced });
       ctx.route = route.kind;
       if (route.kind === 'tunnel') tunnel.touch();
@@ -610,10 +890,10 @@ function createGateway(options) {
       let upstream;
       try {
         upstream = await transport.sendUpstream({
-          url: targetUrl,
+          url: activeTargetUrl,
           method: req.method,
           headers,
-          body: body.length > 0 ? body : null,
+          body: activeBody.length > 0 ? activeBody : null,
           agent: route.agent,
           timeoutMs: cfg.upstreamTimeoutMs,
           signal: abort.signal,
@@ -625,6 +905,7 @@ function createGateway(options) {
         log(stats.lastError);
         if (abort.signal.aborted) return undefined;
         if (!networkRetried && route.kind !== 'tunnel' && cfg.tunnel.enabled) {
+          routeCache = { at: 0, route: null };
           networkRetried = true;
           tunnelForced = true;
           continue;
@@ -634,19 +915,22 @@ function createGateway(options) {
           stats.tunnelRecoveries += 1;
           evictTunnelAgent();
           routeCache = { at: 0, route: null };
-          const nic = currentNic();
-          const quickProbe = await transport.probeEndpoint({
-            baseUrl: cfg.baseUrl,
-            apiKey: cfg.apiKey,
-            timeoutMs: Math.min(2_500, cfg.probe.timeoutMs),
-            agent: directAgent(nic ? nic.address : null),
-          });
-          if (quickProbe.ok || (quickProbe.serverError && !sanitize.looksOffCampus(quickProbe.sample || '', cfg.sanitize))) {
-            const fallback = directRoute(nic);
-            routeCache = { at: Date.now(), route: fallback };
-            tunnelForced = false;
-            log(`tunnel error (${code}) — direct route reachable (${quickProbe.status}), falling back to ${fallback.kind}`);
-            continue;
+          if (cfg.tunnel.directFirst !== false) {
+            const nic = currentNic();
+            const quickProbe = await transport.probeEndpoint({
+              baseUrl: cfg.baseUrl,
+              apiKey: primaryProbeApiKey(cfg),
+              timeoutMs: Math.min(2_500, cfg.probe.timeoutMs),
+              agent: directAgent(nic ? nic.address : null),
+            });
+            const quickOffCampus = sanitize.looksOffCampus(quickProbe.sample || '', cfg.sanitize);
+            if ((quickProbe.ok || quickProbe.serverError) && !quickOffCampus) {
+              const fallback = directRoute(nic);
+              routeCache = { at: Date.now(), route: fallback };
+              tunnelForced = false;
+              log(`tunnel error (${code}) — direct route reachable (${quickProbe.status}), falling back to ${fallback.kind}`);
+              continue;
+            }
           }
           const bind = transport.parseBind(cfg.tunnel.httpBind, '127.0.0.1');
           const portAlive = bind.port > 0
@@ -684,11 +968,47 @@ function createGateway(options) {
       const contentType = String(upstreamRes.headers['content-type'] || '');
       const serverFailure = status >= 500 && status < 600;
 
-      // ---- 上游熔断器 / 429 容量冷却：全局共享冷却闸门 + 有限重试（模块 6） ----
-      if ((status === 400 || status === 429 || status === 502 || status === 503) && !sanitize.isHtmlContentType(contentType)) {
+      // ---- 额度用尽无状态轮询 / 上游熔断器 / 429 容量冷却（模块 6） ----
+      if ((status === 400 || status === 402 || status === 403 || status === 429 || status === 502 || status === 503) && !sanitize.isHtmlContentType(contentType)) {
         const { buffer } = await transport.readBody(upstreamRes, 256 * 1024);
         const bodyText = buffer.toString('utf8');
-        if (cfg.retry.circuitBreakerEnabled !== false) {
+        const isGarbage = sanitize.looksOffCampus(bodyText, cfg.sanitize)
+          || sanitize.looksLikeHtml(bodyText)
+          || (serverFailure && sanitize.looksLikeHtml(sanitize.maybeJsonText(bodyText)));
+        if (isGarbage) {
+          stats.lastError = 'upstream returned garbage/login page';
+          if (!serverFailure && route.kind !== 'tunnel' && cfg.tunnel.enabled && !tunnelForced) {
+            routeCache = { at: 0, route: null };
+            tunnelForced = true;
+            networkRetried = true;
+            continue;
+          }
+          return sanitizedResponse(res, { rawText: bodyText, reason: 'garbage', upstreamStatus: status, route: route.kind });
+        }
+        // 严格仅当上游明确返回「账号额度/余额用尽」时按优先级切换下一把后端 API Key；
+        // 其余任何错误（401 鉴权失败、普通 429 限流、400 参数错、403 无权限、5xx 等）均不切 Key。
+        if (retryLib.isQuotaExhausted({ status, bodyText })) {
+          if (apiKeyIndex + 1 < activeKeys.length) {
+            const prevEntry = currentApiEntry();
+            apiKeyIndex += 1;
+            const nextEntry = currentApiEntry();
+            attempt429 = 0;
+            attemptCircuit = 0;
+            emptyRetries = 0;
+            stats.apiKeyFailovers += 1;
+            ctx.apiKeyFailovers = (ctx.apiKeyFailovers || 0) + 1;
+            ctx.apiKeyPriority = nextEntry.priority;
+            ctx.apiKeyLabel = nextEntry.label || `#${nextEntry.priority}`;
+            log(`api pool: ${apiEntryDisplay(prevEntry)} quota exhausted (HTTP ${status}) -> switching to ${apiEntryDisplay(nextEntry)} (${apiKeyIndex + 1}/${activeKeys.length})`);
+            continue;
+          }
+          stats.apiPoolExhausted += 1;
+          ctx.apiPoolExhausted = true;
+          stats.lastError = `api pool exhausted: all ${activeKeys.length} API key(s) returned quota exhausted (HTTP ${status})`;
+          log(stats.lastError);
+          return forwardBuffered(res, status, upstreamRes.headers, buffer);
+        }
+        if ((status === 400 || status === 429 || status === 502 || status === 503) && cfg.retry.circuitBreakerEnabled !== false) {
           const circuit = retryLib.parseCircuitSignal({ status, headers: upstreamRes.headers, bodyText });
           if (circuit && circuit.isCircuit) {
             const fallbackMs = Math.max(5_000, cfg.retry.hintlessBaseDelayMs || 5_000);
@@ -730,9 +1050,6 @@ function createGateway(options) {
             }
           }
         }
-        if (serverFailure && (sanitize.looksLikeHtml(sanitize.maybeJsonText(bodyText)) || sanitize.looksOffCampus(bodyText, cfg.sanitize))) {
-          return sanitizedResponse(res, { rawText: bodyText, reason: 'html', upstreamStatus: status, route: route.kind });
-        }
         if (retryLib.parseInputLengthExceeded({ status, bodyText })) {
           stats.lastError = 'upstream HTTP 400: input length exceeded (not retried)';
           log(stats.lastError);
@@ -744,6 +1061,7 @@ function createGateway(options) {
         const { buffer } = await transport.readBody(upstreamRes, 512 * 1024);
         stats.lastError = 'upstream returned text/html';
         if (!serverFailure && route.kind !== 'tunnel' && cfg.tunnel.enabled && !tunnelForced) {
+          routeCache = { at: 0, route: null };
           tunnelForced = true;
           networkRetried = true;
           continue;
@@ -753,7 +1071,9 @@ function createGateway(options) {
 
       // ---- SSE 流 ----
       if (isEventStream(upstreamRes.headers)) {
-        const pump = await pumpStream(upstreamRes, res, abort, { stripMarker: restoreOutboundMarker });
+        const pump = bridgedToChat
+          ? await pumpBridgedStream(upstreamRes, res, abort, { stripMarker: restoreOutboundMarker, model: requestedModel, bridgeReason })
+          : await pumpStream(upstreamRes, res, abort, { stripMarker: restoreOutboundMarker });
         if (!pump.sent) {
           const looksHtml = sanitize.looksLikeHtml(pump.sample) || sanitize.looksOffCampus(pump.sample, cfg.sanitize);
           if (looksHtml) {
@@ -781,6 +1101,14 @@ function createGateway(options) {
               '⚠️ 智小航：上游返回了空响应流（可能处于冷却或隧道异常），已重试仍为空，请稍后再试'));
           }
         }
+        lastApiKeyUsed = {
+          id: activeEntry.id,
+          label: activeEntry.label || '',
+          priority: activeEntry.priority,
+          totalKeys: activeKeys.length,
+          failovers: ctx.apiKeyFailovers || 0,
+          at: new Date().toISOString(),
+        };
         return undefined;
       }
 
@@ -800,11 +1128,52 @@ function createGateway(options) {
       if (garbage) {
         stats.lastError = 'upstream returned garbage/login page';
         if (!serverFailure && route.kind !== 'tunnel' && cfg.tunnel.enabled && !tunnelForced) {
+          routeCache = { at: 0, route: null };
           tunnelForced = true;
           networkRetried = true;
           continue;
         }
         return sanitizedResponse(res, { rawText: text, reason: 'garbage', upstreamStatus: status, route: route.kind });
+      }
+      if (isResponsesPost && !bridgedToChat && !bridgeFallbackAttempted && parsedResponsesReq
+        && responsesCompat.isNoRouteResponse(status, text)) {
+        bridgeFallbackAttempted = true;
+        markModelNoResponsesRoute(requestedModel);
+        if (activateResponsesBridge('fallback_404', status)) {
+          log(`upstream HTTP ${status} no_route on /v1/responses for model=${requestedModel || 'unknown'} — auto-falling back to /v1/chat/completions`);
+          continue;
+        }
+      }
+      if (status === 200 && req.method === 'GET' && (pathname === '/v1/models' || pathname === '/v1/models/')) {
+        updateModelCapabilitiesFromModelsPayload(text);
+        const enriched = enrichModelsListPayload(text);
+        if (enriched !== text) {
+          outBuffer = Buffer.from(enriched, 'utf8');
+        }
+      }
+      if (status >= 200 && status < 300) {
+        lastApiKeyUsed = {
+          id: activeEntry.id,
+          label: activeEntry.label || '',
+          priority: activeEntry.priority,
+          totalKeys: activeKeys.length,
+          failovers: ctx.apiKeyFailovers || 0,
+          at: new Date().toISOString(),
+        };
+      }
+      if (bridgedToChat) {
+        const bridgeHeaders = {
+          'x-zxh-protocol-bridge': 'responses->chat',
+          'x-zxh-bridge-reason': bridgeReason || 'compat',
+        };
+        if (status >= 200 && status < 300) {
+          const converted = responsesCompat.convertChatResponseToResponses(text, requestedModel);
+          if (converted) {
+            outBuffer = Buffer.from(typeof converted === 'string' ? converted : JSON.stringify(converted), 'utf8');
+            return forwardBuffered(res, status, { 'content-type': 'application/json; charset=utf-8' }, outBuffer, bridgeHeaders);
+          }
+        }
+        return forwardBuffered(res, status, upstreamRes.headers, outBuffer, bridgeHeaders);
       }
       return forwardBuffered(res, status, upstreamRes.headers, outBuffer);
     }
@@ -813,13 +1182,22 @@ function createGateway(options) {
   function statusSnapshot() {
     const cfg = config();
     const nic = currentNic();
+    const activeKeys = getActiveApiKeys(cfg);
     return {
       plugin: 'dsh-zhixiaohang-connect',
       listening: stats.started,
       port: stats.port,
       baseUrl: cfg.baseUrl,
-      apiKeyPresent: Boolean(cfg.apiKey),
+      apiKeyPresent: activeKeys.length > 0,
       credentialsPresent: Boolean(cfg.studentId && cfg.password),
+      directFirst: cfg.tunnel.directFirst !== false,
+      apiPool: {
+        total: Array.isArray(cfg.apiKeys) ? cfg.apiKeys.length : (activeKeys.length),
+        active: activeKeys.length,
+        failovers: stats.apiKeyFailovers,
+        exhausted: stats.apiPoolExhausted,
+        lastUsed: lastApiKeyUsed,
+      },
       rateLimit: { rpm: cfg.rateLimit.rpm, windowMs: cfg.rateLimit.windowMs, admitted: pacer ? pacer.admitted() : 0, waiting: pacer ? pacer.waiting() : 0 },
       sanitize: {
         enabled: cfg.sanitize.enabled,
@@ -848,7 +1226,22 @@ function createGateway(options) {
         inputTooLongBlocked: stats.inputTooLongBlocked,
         emptyStreamRetries: stats.emptyStreamRetries,
         tunnelRecoveries: stats.tunnelRecoveries,
+        responsesBridged: stats.responsesBridged,
+        responsesFallbacks: stats.responsesFallbacks,
+        apiKeyFailovers: stats.apiKeyFailovers,
+        apiPoolExhausted: stats.apiPoolExhausted,
         routes: stats.routes,
+      },
+      protocolBridge: {
+        discoveredModels: modelCompatMap.size,
+        chatOnlyModels: Array.from(modelCompatMap.values())
+          .filter((m) => m.responses === false && m.chat !== false)
+          .map((m) => m.id),
+        fallbackModels: Array.from(modelCompatMap.values())
+          .filter((m) => m.source === 'fallback_404' && (Date.now() - m.updatedAt) <= modelCompatTtlMs)
+          .map((m) => m.id),
+        bridgedModels: Array.from(bridgedModels.values()),
+        lastBridge,
       },
       vpnInterface: nic ? { name: nic.name, address: nic.address, reason: nic.reason } : null,
       tunInterfaces: detectTunInterfaces(),
@@ -927,7 +1320,71 @@ function createGateway(options) {
     resetAgents,
     pacer: () => pacer,
     setRouteCache: (value) => { routeCache = value; },
+    clearModelCompatCache: () => { modelCompatMap.clear(); bridgedModels.clear(); lastBridge = null; },
   };
 }
 
-module.exports = { createGateway, jsonError, hasContentPayload, isEventStream };
+/**
+ * PI-Desktop 0.24.0+ OpenAI /v1/models 发现会直接读取顶层 display_name / context_window / max_output_tokens。
+ * 智小航上游把元数据嵌套在 model_info 内，且多个模型的 model_info.max_tokens 等于整个上下文窗口；
+ * 因此仅安全提升 display_name、context_window 与显式 max_output_tokens，保留原 model_info 不变。
+ */
+function positiveFiniteNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function enrichModelsListPayload(text) {
+  if (typeof text !== 'string' || !text.trim()) return text;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.data)) return text;
+  let changed = false;
+  const data = parsed.data.map((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return entry;
+    const info = entry.model_info;
+    if (!info || typeof info !== 'object' || Array.isArray(info)) return entry;
+    let next = null;
+    const ensureClone = () => {
+      if (!next) {
+        next = { ...entry };
+        changed = true;
+      }
+      return next;
+    };
+
+    const hasTopDisplay = typeof entry.display_name === 'string' && entry.display_name.trim().length > 0;
+    if (!hasTopDisplay && typeof info.display_name === 'string' && info.display_name.trim().length > 0) {
+      ensureClone().display_name = info.display_name.trim();
+    }
+
+    const hasTopWindow = positiveFiniteNumber(entry.context_window)
+      || positiveFiniteNumber(entry.context_length)
+      || positiveFiniteNumber(entry.inputTokenLimit)
+      || positiveFiniteNumber(entry.contextWindow);
+    if (!hasTopWindow) {
+      const infoWindow = positiveFiniteNumber(info.context_window)
+        || positiveFiniteNumber(info.context_length)
+        || positiveFiniteNumber(info.inputTokenLimit)
+        || positiveFiniteNumber(info.contextWindow);
+      if (infoWindow) ensureClone().context_window = infoWindow;
+    }
+
+    const hasTopMaxOut = positiveFiniteNumber(entry.max_output_tokens)
+      || positiveFiniteNumber(entry.outputTokenLimit);
+    if (!hasTopMaxOut) {
+      const infoMaxOut = positiveFiniteNumber(info.max_output_tokens)
+        || positiveFiniteNumber(info.outputTokenLimit);
+      if (infoMaxOut) ensureClone().max_output_tokens = infoMaxOut;
+    }
+
+    return next || entry;
+  });
+  if (!changed) return text;
+  return JSON.stringify({ ...parsed, data });
+}
+
+module.exports = { createGateway, jsonError, hasContentPayload, isEventStream, enrichModelsListPayload };

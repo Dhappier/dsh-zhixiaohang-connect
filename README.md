@@ -16,10 +16,12 @@
 | 429 / 5xx 抖动 | 指数退避重试 + 按上游提示的冷却时间等待，最多 5 次 |
 | 连续失败后上游封禁 | 熔断器：命中后短暂停发，避免把账号打进更长的惩罚窗口 |
 | 上游偶发返回 HTML 错误页 | 识别后压成一句可读提示，而不是把 HTML 塞进对话 |
-| 校外访问不到 | 自动拉起 EasyConnect 隧道（`zju-connect`），并做端口级自愈 |
+| 校外访问不到 | 直连优先选路；连不通才拉起 EasyConnect 隧道（`zju-connect`），并做端口级自愈 |
 | 出站内容里的敏感串 | 出站关键字归一化 + 提示信息脱敏 |
+| 单个 Key 额度用尽 | 多后端 API Key 优先级列表：上游明确报额度/余额用尽时自动切到下一个启用的 Key |
+| 模型上下文窗口/输出上限不明 | 从上游 `GET /v1/models` 自动发现能力，而不是写死常数 |
 
-这些行为全部来自 `vendor/gateway/`，与 PI-Desktop 版插件、独立网关是**同一份实现**。
+这些行为全部来自 `vendor/gateway/`，取自上游 [sedirk/zxh-guard](https://github.com/sedirk/zxh-guard) 的**网关层 v1.7.0**，与 PI-Desktop 版插件同一份实现。
 
 ## 安装
 
@@ -56,6 +58,7 @@ DSH 的插件设置页会按插件声明的 schema 生成表单：
 | `tunnelServer` | `v.nuaa.edu.cn` | VPN 服务器 |
 | `tunnelProxyPort` / `tunnelSocksPort` | `11081` / `11080` | 隧道本地代理端口 |
 | `sanitizeOutbound` | `true` | 出站脱敏 |
+| `apiKeys` | `[]` | 多后端 API Key 优先级列表（`{ apiKey, label, enabled }`）；非空时取代单个 `apiKey` |
 | `logLevel` | `info` | `silent` / `error` / `info` / `debug` |
 
 `studentId` / `password` / `apiKey` 带 `role('secret')`，设置页按密钥字段渲染。
@@ -134,7 +137,7 @@ $ dsh --profile headless "只回复两个字：你好"
 
 ### 离线端到端测试
 
-Node.js v24.21.0，真实上游、真实凭据，22/22 通过：
+Node.js v24.21.0，真实上游、真实凭据，**29/29 通过**（网关层 v1.7.0）：
 
 ```
 PASS  模块导出 name/inject/Config/apply
@@ -142,7 +145,7 @@ PASS  ctx.effect 注册 4 项
 PASS  provider id = zhixiaohang
 PASS  provider 目录条目
 PASS  model discovery 命名空间
-PASS  进程内网关监听 127.0.0.1:41930
+PASS  进程内网关监听 127.0.0.1:41936
 PASS  写数据目录 gateway.log
 PASS  adapter.listModels() 有模型             :: 19 个
 PASS  registerModelDiscovery 返回模型
@@ -155,9 +158,18 @@ PASS  resolveModel 命中已知模型且通过校验
 PASS  resolveModel 对未知模型也能通过校验（兜底元数据）
 PASS  声明了 reasoning 且接受 max/off/high/未指定
 PASS  上游接受 reasoning_effort=max
+PASS  /health 暴露 directFirst（v1.7.0 字段）
+PASS  /health 暴露 apiPool（v1.7.0 字段）
+PASS  单 apiKey 向后兼容为 1 个启用项           :: ["legacy-primary"]
+PASS  多 Key 按优先级、过滤禁用与重复 key       :: ["1:第一","2:api_3"]
+PASS  多 Key 保留总条数便于排障                 :: 4
+PASS  tunnel.directFirst 可关
+PASS  /health 不回显 API Key 明文
 PASS  卸载后网关已关闭
-==== 22/22 PASS ====
+==== 29/29 PASS ====
 ```
+
+升级到 v1.7.0 后立刻可见的一个改善：`deepseek-flash` 的上下文窗口从写死的 `128000` 变成上游真实值 **`1024000`** —— 这是 v1.6.0 起从 `GET /v1/models` 做能力发现的结果。
 
 其中 `normalizeModelInfo` / `resolveCallWithInfo` 的断言是照 DSH 运行时的实现逐条复刻的，用来防止上面两个缺陷回归。
 
@@ -169,23 +181,32 @@ PASS  卸载后网关已关闭
 - 只声明 `inputModalities: ['text']`：图片会被 `toOpenAiMessages` 拍平丢弃，所以故意不声明 image 模态，避免界面给出做不到的选项。
 - 不发 `usage` 统计块，所以宿主的 token 计数对智小航路线不显示。
 - 工具调用只做 OpenAI `tools` 透传，未做流式 `tool-call-delta` 组装；需要用工具时请先用非流式模型验证。
+- 网关里带了 v1.6.0 的 Responses ↔ Chat 桥接（`responses-compat.js`），但本插件自己只走 `/v1/chat/completions`，所以这层对本插件的对话没有影响。
 - 隧道依赖 EasyConnect 协议，上游改协议就得等 `zju-connect` 跟进。
 - 只在 Windows 上验证过；隧道引擎也只有 Windows amd64 版。
 - `vendor/` 与上游源的差异只有**一处**，见下。
 
 ## 与上游网关的差异
 
-为保证可审计，`vendor/gateway/*.js` 逐字节复制自智小航守护网关，**唯一**一处改动是 `/health` 里的自报名，避免用户排障时看到别的插件名：
+为保证可审计，`vendor/gateway/*.js` 逐字节复制自 [sedirk/zxh-guard](https://github.com/sedirk/zxh-guard) **v1.7.0** 的 `lib/`，**唯一**一处改动是 `/health` 里的自报名，避免用户排障时看到别的插件名：
 
 ```diff
---- a/gateway.js
+--- a/gateway.js  (v1.7.0)
 +++ b/gateway.js
-@@ -817,1 +817,1 @@
+@@ -1187,1 +1187,1 @@
 -      plugin: 'local.zhixiaohang-guard',
 +      plugin: 'dsh-zhixiaohang-connect',
 ```
 
-`vendor/gateway/package.json` 只用于声明该目录为 CommonJS（根 `package.json` 是 `type: module`），不参与逻辑。
+只带网关的依赖闭包，**不带 PI-Desktop 专用的文件**：
+
+| 带上（9 个） | 不带 | 为什么 |
+| --- | --- | --- |
+| `config.js` `gateway.js` `net-isolate.js` `rate-limit.js` `responses-compat.js` `retry.js` `sanitize.js` `transport.js` `tunnel.js` | `engine.js` | PI 入口用的隧道引擎下载/校验，DSH 里由 `bin/install-zju-connect.ps1` 负责 |
+| | `config-admin.js` + `renderer/config.html` | PI 配置面板（HTML/后端），DSH 里由插件设置页替代 |
+| | `main.js` / `manifest.json` / `bin/*.ps1` / 托盘脚本 | PI 插件外壳与 Windows 托盘，DSH 不需要 |
+
+`vendor/gateway/package.json` 只用于声明该目录为 CommonJS（根 `package.json` 是 `type: module`），不参与逻辑。全部 9 个文件都只用 Node 内置模块，零第三方运行时依赖。
 
 想自行核验这份差异：
 

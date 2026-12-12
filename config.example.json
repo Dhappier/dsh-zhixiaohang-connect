@@ -11,6 +11,14 @@
   "password": "",
   "apiKey": "",
 
+  "_apiKeys说明": [
+    "可选。多个后端 API Key 的优先级列表，越靠前越优先。",
+    "上游明确报「额度/余额用尽」时自动切到下一个启用的 Key；其它错误（401/429/5xx）不会切换。",
+    "每次请求都从最高优先级的启用 Key 重新开始，不记忆额度耗尽状态。",
+    "留空则回退到上面的单 apiKey 字段（完全向后兼容旧配置）。"
+  ],
+  "apiKeys": [],
+
   "baseUrl": "https://token.nuaa.edu.cn/v1",
   "gatewayPort": 41930,
   "upstreamTimeoutMs": 600000,
@@ -22,6 +30,7 @@
 
   "tunnel": {
     "enabled": true,
+    "directFirst": true,
     "exePath": "bin/zju-connect.exe",
     "server": "v.nuaa.edu.cn",
     "port": 443,

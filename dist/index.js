@@ -53,6 +53,16 @@ export const Config = z.object({
     .description('南航统一身份认证学号（校园网隧道登录用；留在校内网时可不填）'),
   password: z.string().default('').role('secret').description('南航统一身份认证密码'),
   apiKey: z.string().default('').role('secret').description('智小航 API Key，从 token.nuaa.edu.cn 获取'),
+  apiKeys: z
+    .array(
+      z.object({
+        apiKey: z.string().default('').role('secret').description('后端 API Key'),
+        label: z.string().default('').description('备注（可选）'),
+        enabled: z.boolean().default(true).description('是否启用'),
+      }),
+    )
+    .default([])
+    .description('多后端 API Key 优先级列表：越靠前越优先，上游额度耗尽时自动切到下一个'),
   baseUrl: z.string().default(DEFAULTS.baseUrl).description('智小航 API 根地址'),
   gatewayPort: z
     .number()
@@ -64,6 +74,7 @@ export const Config = z.object({
   tunnelServer: z.string().default(DEFAULTS.tunnel.server).description('VPN 服务器地址'),
   tunnelProxyPort: z.number().default(11081).description('隧道本地 HTTP 代理端口'),
   tunnelSocksPort: z.number().default(11080).description('隧道本地 SOCKS5 代理端口'),
+  tunnelDirectFirst: z.boolean().default(true).description('选路时优先直连，连不通再拉起隧道'),
   sanitizeOutbound: z.boolean().default(true).description('出站关键字与上游提示信息脱敏'),
   logLevel: z.string().default('info').description('日志级别：silent / error / info / debug'),
 });
@@ -159,10 +170,26 @@ export function buildEffectiveConfig(pluginConfig, dataDir, effectiveDir, log) {
   putNumber('upstreamTimeoutMs', pluginConfig.upstreamTimeoutMs);
   if (typeof pluginConfig.rpm === 'number') overlay.rateLimit = { rpm: pluginConfig.rpm };
 
+  /**
+   * 多后端 API Key（v1.7.0 起）：只在设置页真的填了 key 时才覆盖 config.json 里的列表。
+   * 官方 normalizeApiKeys 接受 { id?, label, apiKey, enabled }，id 交给它统一生成，避免撞名。
+   */
+  if (Array.isArray(pluginConfig.apiKeys)) {
+    const list = pluginConfig.apiKeys
+      .filter((entry) => entry && typeof entry.apiKey === 'string' && entry.apiKey.trim() !== '')
+      .map((entry) => ({
+        apiKey: entry.apiKey.trim(),
+        label: typeof entry.label === 'string' ? entry.label : '',
+        enabled: entry.enabled !== false,
+      }));
+    if (list.length > 0) overlay.apiKeys = list;
+  }
+
   const tunnel = {};
   if (typeof pluginConfig.tunnelProxyPort === 'number') tunnel.httpBind = `127.0.0.1:${pluginConfig.tunnelProxyPort}`;
   if (typeof pluginConfig.tunnelSocksPort === 'number') tunnel.socksBind = `127.0.0.1:${pluginConfig.tunnelSocksPort}`;
   if (typeof pluginConfig.tunnelEnabled === 'boolean') tunnel.enabled = pluginConfig.tunnelEnabled;
+  if (typeof pluginConfig.tunnelDirectFirst === 'boolean') tunnel.directFirst = pluginConfig.tunnelDirectFirst;
   if (typeof pluginConfig.tunnelServer === 'string' && pluginConfig.tunnelServer.trim() !== '') {
     tunnel.server = pluginConfig.tunnelServer.trim();
   }
@@ -244,7 +271,13 @@ export function apply(ctx, config = {}) {
 
   const dataDir = resolveDataDir();
   const effectiveDir = path.join(dataDir, '.effective');
-  const secrets = [config.password, config.apiKey, config.studentId];
+  // 日志脱敏要覆盖所有后端 Key（不只是设置页那一个），否则列表里的 key 会漏进日志。
+  const secrets = [
+    config.password,
+    config.apiKey,
+    config.studentId,
+    ...(Array.isArray(config.apiKeys) ? config.apiKeys.map((entry) => entry && entry.apiKey) : []),
+  ];
   const log = createLogger(dataDir, config.logLevel, secrets);
 
   const configuredPort =
@@ -296,7 +329,8 @@ export function apply(ctx, config = {}) {
       'info',
       `网关就绪：${adapter.baseUrl}/v1 ｜ 上游 ${state.config.baseUrl} ｜ ` +
         `限速 ${state.config.rateLimit.rpm} RPM ｜ 隧道 ${state.config.tunnel.enabled ? '开' : '关'} ｜ ` +
-        `凭据：API Key ${state.config.apiKey ? '已配置' : '缺失'}、学号 ${state.config.studentId ? '已配置' : '缺失'}`,
+        `凭据：启用 ${Array.isArray(state.config.activeApiKeys) ? state.config.activeApiKeys.length : 0} 个 API Key、` +
+        `学号 ${state.config.studentId ? '已配置' : '缺失'}`,
     );
     return state.port;
   };
