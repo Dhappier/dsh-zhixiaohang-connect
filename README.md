@@ -21,6 +21,7 @@
 | 单个 Key 额度用尽 | 多后端 API Key 优先级列表：上游明确报额度/余额用尽时自动切到下一个启用的 Key |
 | 模型上下文窗口/输出上限不明 | 从上游 `GET /v1/models` 自动发现能力，而不是写死常数 |
 | 模型元数据把限速配额吃光 | 模型列表带 TTL 缓存 + 单飞 + 上游超时回退旧列表，宿主再怎么问也只占一次配额 |
+| 上游报一堆模型、你只用几个 | `models` 白名单：只暴露你列的 id，并按你给的顺序显示（留空 = 上游全部） |
 
 这些行为全部来自 `vendor/gateway/`，取自上游 [sedirk/zxh-guard](https://github.com/sedirk/zxh-guard) 的**网关层 v1.7.0**，与 PI-Desktop 版插件同一份实现。
 
@@ -62,6 +63,7 @@ DSH 的插件设置页会按插件声明的 schema 生成表单：
 | `apiKeys` | `[]` | 多后端 API Key 优先级列表（`{ apiKey, label, enabled }`）；非空时取代单个 `apiKey` |
 | `logLevel` | `info` | `silent` / `error` / `info` / `debug` |
 | `modelCacheTtlMs` | `60000` | 模型列表缓存时长（毫秒） |
+| `models` | `[]` | 只暴露这些模型 id（留空 = 上游报什么显示什么）。上游实测报 19 个 |
 
 `studentId` / `password` / `apiKey` 带 `role('secret')`，设置页按密钥字段渲染。
 
@@ -139,7 +141,7 @@ $ dsh --profile headless "只回复两个字：你好"
 
 ### 离线端到端测试
 
-Node.js v24.21.0，真实上游、真实凭据，**32/32 通过**（网关层 v1.7.0）：
+Node.js v24.21.0，真实上游、真实凭据，**36/36 通过**（网关层 v1.7.0）：
 
 ```
 PASS  模块导出 name/inject/Config/apply
@@ -168,10 +170,14 @@ PASS  /health 暴露 apiPool（v1.7.0 字段）
 PASS  单 apiKey 向后兼容为 1 个启用项           :: ["legacy-primary"]
 PASS  多 Key 按优先级、过滤禁用与重复 key       :: ["1:第一","2:api_3"]
 PASS  多 Key 保留总条数便于排障                 :: 4
+PASS  models 白名单只暴露指定的模型、按给定顺序
+PASS  白名单里上游没报的 id 也给兜底元数据
+PASS  白名单条目同样通过 DSH 校验
+PASS  空白名单仍透出上游全部模型
 PASS  tunnel.directFirst 可关
 PASS  /health 不回显 API Key 明文
 PASS  卸载后网关已关闭
-==== 32/32 PASS ====
+==== 36/36 PASS ====
 ```
 
 ### 修复记录：模型列表卡住（v0.3.1）
@@ -199,6 +205,27 @@ counters: requests=12  paced=0        ← 一次都没被限速扣住
 ```
 
 **这个缺陷不是升级引入的**：v1.4.2 的限速器对每个转发请求（含 `/v1/models`）同样扣配额，`rate-limit.js` 两版逐字节一致。它是我这套 adapter 一直缺缓存所致，只是打开模型列表时才会触发。
+
+### 修复记录：模型列表太长（v0.4.0）
+
+**症状**：上游 `/v1/models` 实测报 **19 个**模型，全都出现在模型选择器里；使用者只想要其中两三个。
+
+**结论**：这 19 个是**上游自己报的**，不是插件造的。绕开插件直接请求上游核对过，并逐个试了「多出来的」那些：
+
+```
+GET https://token.nuaa.edu.cn/v1/models        → 19 个
+glm-5.3 / kimi-k3 / step-5 / … 各发 1 token     → 全部 HTTP 200 可用
+```
+
+**修法**：加 `models` 白名单设置 —— 只暴露你列的 id，并按你写的顺序显示；留空则照旧透出上游全部（默认行为不变）。白名单里的 id 即使上游暂时没报，也会给兜底元数据，不会从列表里消失。
+
+配好之后启动日志会写明白：
+
+```
+网关就绪：http://127.0.0.1:41930/v1 ｜ … ｜ 模型白名单 2 项
+```
+
+顺带把日志写入从常开的 `createWriteStream` 改成逐行 `appendFileSync` —— 之前日志文件被插件独占，外部工具（tail、编辑器）打不开；改完既能边跑边看，也少了流上未处理 error 事件的风险。
 
 升级到 v1.7.0 后立刻可见的一个改善：`deepseek-flash` 的上下文窗口从写死的 `128000` 变成上游真实值 **`1024000`** —— 这是 v1.6.0 起从 `GET /v1/models` 做能力发现的结果。
 

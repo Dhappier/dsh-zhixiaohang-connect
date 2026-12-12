@@ -81,6 +81,10 @@ export const Config = z.object({
     .default(60000)
     .description('模型列表缓存时长（毫秒）：宿主反复询问模型信息时不再每次打上游，避免吃掉 28 RPM 配额'),
   logLevel: z.string().default('info').description('日志级别：silent / error / info / debug'),
+  models: z
+    .array(z.string())
+    .default([])
+    .description('只暴露这些模型 id，按此顺序显示（留空 = 上游报什么就显示什么）'),
 });
 
 /* ------------------------------------------------------------------ 数据目录 */
@@ -99,10 +103,9 @@ const LEVEL_RANK = { silent: 0, error: 1, info: 2, debug: 3 };
 
 function createLogger(dataDir, level, secrets) {
   const min = LEVEL_RANK[String(level || 'info').toLowerCase()] ?? LEVEL_RANK.info;
-  let sink = null;
+  const logFile = path.join(dataDir, 'gateway.log');
   try {
     fs.mkdirSync(dataDir, { recursive: true });
-    sink = fs.createWriteStream(path.join(dataDir, 'gateway.log'), { flags: 'a' });
   } catch {
     /* 只写控制台：数据目录不可写不该让插件起不来。 */
   }
@@ -121,9 +124,11 @@ function createLogger(dataDir, level, secrets) {
     if (kind === 'error') console.error(`[zhixiaohang] ${message}`);
     else if (rank <= LEVEL_RANK.info) console.log(`[zhixiaohang] ${message}`);
     try {
-      sink?.write(`${line}\n`);
+      // 逐行 append，而不是常开的写入流：外部工具（tail / 编辑器）能读到日志，
+      // 也不会因为流上的 error 事件没人接而升级成未捕获异常。
+      fs.appendFileSync(logFile, `${line}\n`, 'utf8');
     } catch {
-      /* 磁盘满或被锁时忽略 */
+      /* 磁盘满或被占用时忽略 */
     }
   };
 }
@@ -300,6 +305,7 @@ export function apply(ctx, config = {}) {
       typeof config.modelCacheTtlMs === 'number' && Number.isFinite(config.modelCacheTtlMs)
         ? config.modelCacheTtlMs
         : 60000,
+    models: Array.isArray(config.models) ? config.models : [],
   });
 
   const state = { config: null, tunnel: null, gateway: null, port: null };
@@ -338,7 +344,8 @@ export function apply(ctx, config = {}) {
       `网关就绪：${adapter.baseUrl}/v1 ｜ 上游 ${state.config.baseUrl} ｜ ` +
         `限速 ${state.config.rateLimit.rpm} RPM ｜ 隧道 ${state.config.tunnel.enabled ? '开' : '关'} ｜ ` +
         `凭据：启用 ${Array.isArray(state.config.activeApiKeys) ? state.config.activeApiKeys.length : 0} 个 API Key、` +
-        `学号 ${state.config.studentId ? '已配置' : '缺失'}`,
+        `学号 ${state.config.studentId ? '已配置' : '缺失'} ｜ ` +
+        `模型白名单 ${Array.isArray(config.models) && config.models.length > 0 ? `${config.models.length} 项` : '未设置（透出上游全部）'}`,
     );
     return state.port;
   };
@@ -398,7 +405,9 @@ export function apply(ctx, config = {}) {
         await Promise.race([ready, new Promise((resolve) => setTimeout(resolve, 10_000))]);
         if (!state.gateway) return [];
         try {
-          return await adapter.listModels();
+          const exposed = await adapter.listModels();
+          log('info', `模型发现：向上游要了 1 次，暴露 ${exposed.length} 个模型${Array.isArray(config.models) && config.models.length > 0 ? '（受 models 白名单限制）' : ''}`);
+          return exposed;
         } catch (error) {
           log('info', `模型列表获取失败：${error && error.message ? error.message : error}`);
           return [];

@@ -127,6 +127,15 @@ export class ZhixiaohangAdapter {
     this.modelFetchTimeoutMs = Number.isFinite(options.modelFetchTimeoutMs) ? options.modelFetchTimeoutMs : 8_000;
     this.cachedModels = null;
     this.inflightModels = null;
+    /**
+     * 只暴露这些模型 id（空 = 上游全部）。
+     *
+     * 上游 /v1/models 会报一长串（实测 19 个），但人通常只用其中几个；
+     * 白名单同时决定「留哪些」和「显示顺序」；不在上游清单里的 id 也给一份兜底元数据。
+     */
+    this.modelAllowlist = Array.isArray(options.models)
+      ? options.models.map((value) => String(value).trim()).filter((value) => value.length > 0)
+      : [];
   }
 
   providerInfo() {
@@ -173,7 +182,15 @@ export class ZhixiaohangAdapter {
     const list = Array.isArray(payload?.data) ? payload.data : [];
     const mapped = list.map((m) => toResolvedModel(provider ?? PROVIDER_ID, String(m.id), m));
     if (mapped.length === 0) throw new Error('上游 /v1/models 返回空列表');
-    return mapped;
+    return this.#applyAllowlist(provider, mapped);
+  }
+
+  /** 按 models 白名单过滤（空白名单 = 原样返回全部）。 */
+  #applyAllowlist(provider, mapped) {
+    if (this.modelAllowlist.length === 0) return mapped;
+    return this.modelAllowlist.map(
+      (id) => mapped.find((m) => m.id === id) ?? toResolvedModel(provider ?? PROVIDER_ID, id, {}),
+    );
   }
 
   /**
