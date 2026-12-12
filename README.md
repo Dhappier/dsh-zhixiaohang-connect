@@ -64,8 +64,21 @@ DSH 的插件设置页会按插件声明的 schema 生成表单：
 | `logLevel` | `info` | `silent` / `error` / `info` / `debug` |
 | `modelCacheTtlMs` | `60000` | 模型列表缓存时长（毫秒） |
 | `models` | `[]` | 只暴露这些模型 id（留空 = 上游报什么显示什么）。上游实测报 19 个 |
+| `exposeProvider` | `true` | 是否在模型列表里注册「智小航」这组 provider。设 `false` = 只跑网关，供你自己配的 provider 条目指向本机端口 |
 
 `studentId` / `password` / `apiKey` 带 `role('secret')`，设置页按密钥字段渲染。
+
+### 只跑网关（不注册 provider）
+
+如果你习惯在宿主设置里**自己配 provider 条目**指向本机网关（比如已有的 `zxh` / `cxy-zxh` 这类条目），把 `exposeProvider` 设为 `false`：插件仍然起网关、管隧道、做限速与脱敏，但**不在模型列表里注册自己那一组**，选择器里就只留你配的条目。
+
+网关地址（端口以启动日志为准，被占用会自动顺延）：
+
+```
+http://127.0.0.1:41930/v1
+```
+
+⚠️ 本插件只带一个 Key（或 `apiKeys` 池），**不按每个请求的 `Authorization` 头选 Key** —— 多条 provider 条目指向同一个网关时会共用同一份 Key，宿主的 `apiKeyEnv` 在这种用法下不起作用。
 
 ### 数据目录
 
@@ -141,7 +154,7 @@ $ dsh --profile headless "只回复两个字：你好"
 
 ### 离线端到端测试
 
-Node.js v24.21.0，真实上游、真实凭据，**36/36 通过**（网关层 v1.7.0）：
+Node.js v24.21.0，真实上游、真实凭据，**38/38 通过**（网关层 v1.7.0）：
 
 ```
 PASS  模块导出 name/inject/Config/apply
@@ -176,8 +189,10 @@ PASS  白名单条目同样通过 DSH 校验
 PASS  空白名单仍透出上游全部模型
 PASS  tunnel.directFirst 可关
 PASS  /health 不回显 API Key 明文
+PASS  exposeProvider:false 只注册生命周期、不注册任何 provider
+PASS  exposeProvider:false 时网关照常启动（仍然可用）
 PASS  卸载后网关已关闭
-==== 36/36 PASS ====
+==== 38/38 PASS ====
 ```
 
 ### 修复记录：模型列表卡住（v0.3.1）

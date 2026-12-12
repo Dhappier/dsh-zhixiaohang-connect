@@ -46,6 +46,10 @@ const PORT_CANDIDATE_COUNT = 5;
 
 export const Config = z.object({
   enabled: z.boolean().default(true).description('启用智小航模型服务'),
+  exposeProvider: z
+    .boolean()
+    .default(true)
+    .description('是否在模型列表里注册「智小航」这组 provider；关掉则只跑网关，供你自己配的 provider 指向本机端口'),
   studentId: z
     .string()
     .default('')
@@ -378,43 +382,57 @@ export function apply(ctx, config = {}) {
     return null;
   });
 
-  // 1) provider 适配器
-  ctx.effect(() => ctx.llm.registerAdapter([PROVIDER_ID], adapter), 'zhixiaohang: native adapter');
-
-  // 2) 设置页的 provider 目录
+  /**
+   * 是否把自己作为 provider 暴露给宿主。
+   *
+   * `exposeProvider: false` 时只跑网关、不注册任何 provider ——
+   * 适合「自己另配了 provider 条目指向本机网关」的用法，
+   * 模型列表里就不会多出「智小航」这一组。
+   */
   const settingsNs = ctx.fiber?.entry?.options?.id || name;
-  ctx.effect(
-    () =>
-      ctx.llm.registerConfigurableProviders([
-        {
-          provider: PROVIDER_ID,
-          displayName: '智小航 · 南航',
-          settingsNs,
-          settingsPath: [],
-          declared: false,
-        },
-      ]),
-    'zhixiaohang: provider directory',
-  );
+  const exposeProvider = config.exposeProvider !== false;
+  if (!exposeProvider) {
+    log('info', `exposeProvider=false：只跑网关、不注册 provider（网关 ${adapter.baseUrl}/v1）`);
+  }
 
-  // 3) 模型发现：网关没起时不抛错，否则会连带宿主设置页报错。
-  ctx.effect(
-    () =>
-      ctx.llm.registerModelDiscovery(settingsNs, async () => {
-        // 启动最多等 10 秒：等不到就按「网关还没就绪」处理，绝不让宿主的模型列表一直转圈。
-        await Promise.race([ready, new Promise((resolve) => setTimeout(resolve, 10_000))]);
-        if (!state.gateway) return [];
-        try {
-          const exposed = await adapter.listModels();
-          log('info', `模型发现：向上游要了 1 次，暴露 ${exposed.length} 个模型${Array.isArray(config.models) && config.models.length > 0 ? '（受 models 白名单限制）' : ''}`);
-          return exposed;
-        } catch (error) {
-          log('info', `模型列表获取失败：${error && error.message ? error.message : error}`);
-          return [];
-        }
-      }),
-    'zhixiaohang: model discovery',
-  );
+  if (exposeProvider) {
+    // 1) provider 适配器
+    ctx.effect(() => ctx.llm.registerAdapter([PROVIDER_ID], adapter), 'zhixiaohang: native adapter');
+
+    // 2) 设置页的 provider 目录
+    ctx.effect(
+      () =>
+        ctx.llm.registerConfigurableProviders([
+          {
+            provider: PROVIDER_ID,
+            displayName: '智小航 · 南航',
+            settingsNs,
+            settingsPath: [],
+            declared: false,
+          },
+        ]),
+      'zhixiaohang: provider directory',
+    );
+
+    // 3) 模型发现：网关没起时不抛错，否则会连带宿主设置页报错。
+    ctx.effect(
+      () =>
+        ctx.llm.registerModelDiscovery(settingsNs, async () => {
+          // 启动最多等 10 秒：等不到就按「网关还没就绪」处理，绝不让宿主的模型列表一直转圈。
+          await Promise.race([ready, new Promise((resolve) => setTimeout(resolve, 10_000))]);
+          if (!state.gateway) return [];
+          try {
+            const exposed = await adapter.listModels();
+            log('info', `模型发现：向上游要了 1 次，暴露 ${exposed.length} 个模型${Array.isArray(config.models) && config.models.length > 0 ? '（受 models 白名单限制）' : ''}`);
+            return exposed;
+          } catch (error) {
+            log('info', `模型列表获取失败：${error && error.message ? error.message : error}`);
+            return [];
+          }
+        }),
+      'zhixiaohang: model discovery',
+    );
+  }
 
   // 4) 生命周期：插件卸载 / 热重载时停隧道并关网关。
   ctx.effect(() => () => {
