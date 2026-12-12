@@ -76,6 +76,10 @@ export const Config = z.object({
   tunnelSocksPort: z.number().default(11080).description('隧道本地 SOCKS5 代理端口'),
   tunnelDirectFirst: z.boolean().default(true).description('选路时优先直连，连不通再拉起隧道'),
   sanitizeOutbound: z.boolean().default(true).description('出站关键字与上游提示信息脱敏'),
+  modelCacheTtlMs: z
+    .number()
+    .default(60000)
+    .description('模型列表缓存时长（毫秒）：宿主反复询问模型信息时不再每次打上游，避免吃掉 28 RPM 配额'),
   logLevel: z.string().default('info').description('日志级别：silent / error / info / debug'),
 });
 
@@ -292,6 +296,10 @@ export function apply(ctx, config = {}) {
       typeof config.upstreamTimeoutMs === 'number' && Number.isFinite(config.upstreamTimeoutMs)
         ? config.upstreamTimeoutMs
         : DEFAULTS.upstreamTimeoutMs,
+    modelCacheTtlMs:
+      typeof config.modelCacheTtlMs === 'number' && Number.isFinite(config.modelCacheTtlMs)
+        ? config.modelCacheTtlMs
+        : 60000,
   });
 
   const state = { config: null, tunnel: null, gateway: null, port: null };
@@ -306,13 +314,13 @@ export function apply(ctx, config = {}) {
       packageRoot: PACKAGE_ROOT,
       dataPath: dataDir,
       getConfig: () => state.config,
-      log: (message) => log('debug', `[tunnel] ${message}`),
+      log: (message) => log('info', `[tunnel] ${message}`),
       onPidChange: () => {},
     });
 
     state.gateway = createGateway({
       getConfig: () => state.config,
-      log: (message) => log('debug', `[gateway] ${message}`),
+      log: (message) => log('info', `[gateway] ${message}`),
       tunnel: state.tunnel,
       vpn: createVpnAdapter(() => state.tunnel, () => state.config),
       dataPath: dataDir,
@@ -386,7 +394,8 @@ export function apply(ctx, config = {}) {
   ctx.effect(
     () =>
       ctx.llm.registerModelDiscovery(settingsNs, async () => {
-        await ready;
+        // 启动最多等 10 秒：等不到就按「网关还没就绪」处理，绝不让宿主的模型列表一直转圈。
+        await Promise.race([ready, new Promise((resolve) => setTimeout(resolve, 10_000))]);
         if (!state.gateway) return [];
         try {
           return await adapter.listModels();

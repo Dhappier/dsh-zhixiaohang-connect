@@ -99,11 +99,34 @@ function upstreamFailure(status, bodyText) {
 }
 
 export class ZhixiaohangAdapter {
-  /** @param {{ baseUrl: string, apiKey?: string, timeoutMs?: number }} options */
+  /**
+   * @param {{
+   *   baseUrl: string,
+   *   apiKey?: string,
+   *   timeoutMs?: number,
+   *   modelCacheTtlMs?: number,
+   *   modelFetchTimeoutMs?: number,
+   * }} options
+   */
   constructor(options) {
     this.baseUrl = String(options.baseUrl || '').replace(/\/+$/, '');
     this.apiKey = options.apiKey || 'local';
     this.timeoutMs = options.timeoutMs ?? 600_000;
+    /**
+     * 模型列表缓存。
+     *
+     * 为什么必须有：网关的 28 RPM 滑动限速对**每个**转发请求扣配额，`/v1/models` 也不例外，
+     * 满额后会一直睡到最老的一次过期（整整一个 60s 窗口）。而宿主会反复询问模型信息
+     * （模型发现、resolveModel、每次通话前的 prepareCall），如果每次都真去上游取一次，
+     * 元数据调用就会把配额吃光，连真正的对话也得排队 —— 表现为设置页「正在加载模型…」转圈。
+     *
+     * 实测过：162 次请求里 124 次被限速扣住，单次 /v1/models 耗时 111–180 秒。
+     */
+    this.modelCacheTtlMs = Number.isFinite(options.modelCacheTtlMs) ? options.modelCacheTtlMs : 60_000;
+    /** 元数据请求自己的超时：上游慢时宁可给旧列表，也不要让宿主等一个限速窗口。 */
+    this.modelFetchTimeoutMs = Number.isFinite(options.modelFetchTimeoutMs) ? options.modelFetchTimeoutMs : 8_000;
+    this.cachedModels = null;
+    this.inflightModels = null;
   }
 
   providerInfo() {
@@ -115,13 +138,42 @@ export class ZhixiaohangAdapter {
     return { maxRetries: 0 };
   }
 
-  /** 网关 /v1/models 原样透出，这里翻译成宿主要的精确模型元数据。 */
+  /**
+   * 模型列表：带 TTL 缓存 + 单飞（并发调用共享同一次上游请求）+ 失败时回退旧列表。
+   *
+   * 语义：TTL 内直接返回缓存；TTL 过期时最多发一次上游请求；上游超时/报错时，
+   * 只要手上还有旧列表就继续用旧的（宁可数据陈旧，也不能让宿主的模型列表转圈）。
+   */
   async listModels(provider) {
-    const res = await this.#fetch('/v1/models', { method: 'GET' });
+    const cached = this.cachedModels;
+    if (cached && Date.now() - cached.at < this.modelCacheTtlMs) return cached.list;
+    if (this.inflightModels) return this.inflightModels;
+
+    this.inflightModels = this.#fetchModels(provider)
+      .then((list) => {
+        this.cachedModels = { at: Date.now(), list };
+        return list;
+      })
+      .catch((error) => {
+        if (cached) return cached.list;
+        throw error;
+      })
+      .finally(() => {
+        this.inflightModels = null;
+      });
+
+    return this.inflightModels;
+  }
+
+  /** 真正打一次上游 /v1/models，并翻译成宿主要的精确模型元数据。 */
+  async #fetchModels(provider) {
+    const res = await this.#fetch('/v1/models', { method: 'GET', timeoutMs: this.modelFetchTimeoutMs });
     if (!res.ok) throw new Error(upstreamFailure(res.status, await res.text()));
     const payload = await res.json();
     const list = Array.isArray(payload?.data) ? payload.data : [];
-    return list.map((m) => toResolvedModel(provider ?? PROVIDER_ID, String(m.id), m));
+    const mapped = list.map((m) => toResolvedModel(provider ?? PROVIDER_ID, String(m.id), m));
+    if (mapped.length === 0) throw new Error('上游 /v1/models 返回空列表');
+    return mapped;
   }
 
   /**
@@ -229,17 +281,19 @@ export class ZhixiaohangAdapter {
   }
 
   async #fetch(path, init) {
+    // 允许单次调用覆盖超时（元数据请求不该按对话的 10 分钟超时来等）。
+    const { timeoutMs = this.timeoutMs, ...rest } = init;
     const url = `${this.baseUrl}${path}`;
-    const headers = { Authorization: `Bearer ${this.apiKey}`, ...(init.headers || {}) };
+    const headers = { Authorization: `Bearer ${this.apiKey}`, ...(rest.headers || {}) };
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
-    const external = init.signal;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const external = rest.signal;
     if (external) {
       if (external.aborted) controller.abort();
       else external.addEventListener('abort', () => controller.abort(), { once: true });
     }
     try {
-      return await fetch(url, { ...init, headers, signal: controller.signal });
+      return await fetch(url, { ...rest, headers, signal: controller.signal });
     } finally {
       clearTimeout(timer);
     }

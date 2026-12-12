@@ -20,6 +20,7 @@
 | 出站内容里的敏感串 | 出站关键字归一化 + 提示信息脱敏 |
 | 单个 Key 额度用尽 | 多后端 API Key 优先级列表：上游明确报额度/余额用尽时自动切到下一个启用的 Key |
 | 模型上下文窗口/输出上限不明 | 从上游 `GET /v1/models` 自动发现能力，而不是写死常数 |
+| 模型元数据把限速配额吃光 | 模型列表带 TTL 缓存 + 单飞 + 上游超时回退旧列表，宿主再怎么问也只占一次配额 |
 
 这些行为全部来自 `vendor/gateway/`，取自上游 [sedirk/zxh-guard](https://github.com/sedirk/zxh-guard) 的**网关层 v1.7.0**，与 PI-Desktop 版插件同一份实现。
 
@@ -60,6 +61,7 @@ DSH 的插件设置页会按插件声明的 schema 生成表单：
 | `sanitizeOutbound` | `true` | 出站脱敏 |
 | `apiKeys` | `[]` | 多后端 API Key 优先级列表（`{ apiKey, label, enabled }`）；非空时取代单个 `apiKey` |
 | `logLevel` | `info` | `silent` / `error` / `info` / `debug` |
+| `modelCacheTtlMs` | `60000` | 模型列表缓存时长（毫秒） |
 
 `studentId` / `password` / `apiKey` 带 `role('secret')`，设置页按密钥字段渲染。
 
@@ -137,7 +139,7 @@ $ dsh --profile headless "只回复两个字：你好"
 
 ### 离线端到端测试
 
-Node.js v24.21.0，真实上游、真实凭据，**29/29 通过**（网关层 v1.7.0）：
+Node.js v24.21.0，真实上游、真实凭据，**32/32 通过**（网关层 v1.7.0）：
 
 ```
 PASS  模块导出 name/inject/Config/apply
@@ -148,6 +150,9 @@ PASS  model discovery 命名空间
 PASS  进程内网关监听 127.0.0.1:41936
 PASS  写数据目录 gateway.log
 PASS  adapter.listModels() 有模型             :: 19 个
+PASS  8 次串行 + 3 次并发 listModels/resolveModel 只打 1 次上游
+PASS  缓存命中时返回同一份列表内容
+PASS  模型列表条数稳定（缓存不丢模型）
 PASS  registerModelDiscovery 返回模型
 PASS  流式 chat：block-start → text-delta → block-end → finish
 PASS  block-end.block.text 等于累积正文        :: {"type":"text","text":"你好"}
@@ -166,8 +171,34 @@ PASS  多 Key 保留总条数便于排障                 :: 4
 PASS  tunnel.directFirst 可关
 PASS  /health 不回显 API Key 明文
 PASS  卸载后网关已关闭
-==== 29/29 PASS ====
+==== 32/32 PASS ====
 ```
+
+### 修复记录：模型列表卡住（v0.3.1）
+
+**症状**：DSH 设置页/模型选择器一直显示「正在加载模型…」。
+
+**根因（我的缺陷）**：网关的 28 RPM 限速是滑动窗口，对**每个**转发请求扣配额 —— `/v1/models` 也不例外，满额后要一直睡到最老的那次过期（整整一个 60s 窗口）。而我的 adapter 没有模型列表缓存，宿主每次问模型信息（模型发现 + `resolveModel` + 每次通话前的 `prepareCall`）都真去上游取一次，元数据调用就把配额吃光了。
+
+实测到的现场：
+
+```
+rateLimit = {"rpm":28,"windowMs":60000,"admitted":28,"waiting":0}
+counters  = {"requests":162,"paced":124,...}      ← 162 次里 124 次被限速扣住
+/v1/models 单次耗时：111201 / 122295 / 173600 / 180039 ms …（同一批一起返回）
+直连上游对照：/v1/models 194 ms、/v1/models 140 ms —— 快得很
+```
+
+**修法**：`listModels()` 加 TTL 缓存 + 单飞（并发共享一次请求）+ 上游超时（8s）回退旧列表；`resolveModel` 走缓存不再额外打上游；模型发现最多等启动 10 秒，绝不让宿主转圈。同时把网关内部日志从 `debug` 提到 `info` —— 之前这层日志被藏起来了，所以第一次没能及时看见这个问题。
+
+**修复后实测**：
+
+```
+连打 10 次 /v1/models：192, 148, 164, 183, 163, 141, 150, 136, 166, 140 ms
+counters: requests=12  paced=0        ← 一次都没被限速扣住
+```
+
+**这个缺陷不是升级引入的**：v1.4.2 的限速器对每个转发请求（含 `/v1/models`）同样扣配额，`rate-limit.js` 两版逐字节一致。它是我这套 adapter 一直缺缓存所致，只是打开模型列表时才会触发。
 
 升级到 v1.7.0 后立刻可见的一个改善：`deepseek-flash` 的上下文窗口从写死的 `128000` 变成上游真实值 **`1024000`** —— 这是 v1.6.0 起从 `GET /v1/models` 做能力发现的结果。
 
