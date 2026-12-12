@@ -1,0 +1,88 @@
+{
+  "_说明": [
+    "可选文件。平时直接在 DSH 的插件设置页填学号 / 密码 / API Key 即可，不需要这个文件。",
+    "只有两种情况才用它：把旧的独立网关配置迁移过来，或想设置设置页没暴露的高级项。",
+    "用法：把它复制到数据目录并改名 config.json —— %APPDATA%\\dsh-zhixiaohang-connect\\config.json",
+    "优先级：设置页里「填了值」的字段覆盖本文件；设置页留空的字段回退到本文件；本文件没有的用内置默认值。",
+    "改完重启 DSH 生效。绝对不要提交真实凭据。"
+  ],
+
+  "studentId": "",
+  "password": "",
+  "apiKey": "",
+
+  "baseUrl": "https://token.nuaa.edu.cn/v1",
+  "gatewayPort": 41930,
+  "upstreamTimeoutMs": 600000,
+
+  "rateLimit": {
+    "rpm": 28,
+    "windowMs": 60000
+  },
+
+  "tunnel": {
+    "enabled": true,
+    "exePath": "bin/zju-connect.exe",
+    "server": "v.nuaa.edu.cn",
+    "port": 443,
+    "protocol": "easyconnect",
+    "httpBind": "127.0.0.1:11081",
+    "socksBind": "127.0.0.1:11080",
+    "bindInterface": "",
+    "proxyDomains": [],
+    "startTimeoutMs": 25000,
+    "idleTimeoutMs": 1200000,
+    "extraArgs": []
+  },
+
+  "campusClient": {
+    "enabled": true,
+    "httpBind": "127.0.0.1:11081",
+    "socksBind": "127.0.0.1:11080",
+    "domains": ["nuaa.edu.cn"],
+    "startTimeoutMs": 30000
+  },
+
+  "vpnInterface": {
+    "bindEnabled": true,
+    "namePattern": "sangfor|easyconnect|easy connect|ssl vpn|vnic",
+    "cidrs": [],
+    "localAddress": ""
+  },
+
+  "probe": {
+    "timeoutMs": 6000,
+    "cacheMs": 30000
+  },
+
+  "retry": {
+    "maxRetries": 5,
+    "minDelayMs": 1000,
+    "maxDelayMs": 300000,
+    "emptyStreamRetries": 1,
+    "hintlessBackoff": false,
+    "hintlessBaseDelayMs": 5000,
+    "circuitBreakerEnabled": true,
+    "circuitMaxRetries": 1,
+    "circuitPaddingMs": 250
+  },
+
+  "sanitize": {
+    "enabled": true,
+    "maxNoticeChars": 200,
+    "notice": "⚠️ 智小航：校园网隧道未就绪或认证失败，请检查学号密码或网络",
+    "reminderKeys": [
+      "仅限校内访问",
+      "校外访问",
+      "校园网",
+      "统一身份认证",
+      "请先登录",
+      "登录超时",
+      "无权限访问"
+    ],
+    "weakReminderKeys": ["登录", "认证", "VPN"],
+    "outboundEnabled": true,
+    "outboundKeywords": ["phpmyadmin", "adminer"],
+    "maxInputTokens": 1048576
+  }
+}

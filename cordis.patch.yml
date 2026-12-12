@@ -1,0 +1,6 @@
+# 只注册本插件的 provider 与进程内网关，不改动其他 provider、压缩或路由行为。
+- insert:
+    - id: dsh-zhixiaohang-connect
+      name: dsh-zhixiaohang-connect
+      config:
+        enabled: true

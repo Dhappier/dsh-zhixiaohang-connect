@@ -1,0 +1,7 @@
+# 内嵌网关要逐字节保持，禁止任何行尾/编码转换 —— README 里「与上游只有一处差异」的声明依赖这一点。
+vendor/** -text
+
+# 二进制
+bin/*.exe binary
+*.ico binary
+*.png binary

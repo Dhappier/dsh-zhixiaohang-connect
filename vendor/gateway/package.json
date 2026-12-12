@@ -1,0 +1,6 @@
+{
+  "name": "zhixiaohang-gateway-vendor",
+  "private": true,
+  "type": "commonjs",
+  "description": "内嵌的智小航守护网关。与 PI-Desktop 的 local.zhixiaohang-guard 插件、独立网关逐字节相同 —— 这份 package.json 唯一的作用是让 Node 把本目录的 .js 当 CommonJS 解析（根 package.json 是 type: module）。"
+}

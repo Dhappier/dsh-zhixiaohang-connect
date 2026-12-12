@@ -1,0 +1,170 @@
+# dsh-zhixiaohang-connect
+
+把**南航智小航**（`token.nuaa.edu.cn`）接进 **DeepSeek Harness** 的官方插件：进程内跑一个守护网关，负责限速排队、429 冷却重试、熔断、出站脱敏和校园网隧道，插件本体只做协议翻译。
+
+- provider id：`zhixiaohang`，显示名 **智小航 · 南航**
+- 装完即用，**不依赖 PI-Desktop**，也不需要额外的网关进程或开机自启
+- 零第三方运行时依赖：内嵌网关只用 Node 内置模块
+
+## 它解决什么
+
+智小航的 API 有几个使用上的硬约束，直接在客户端里裸调很容易踩：
+
+| 约束 | 本插件的处理 |
+| --- | --- |
+| 28 RPM 上限 | 进程内令牌桶排队，超出的请求等待而不是报错 |
+| 429 / 5xx 抖动 | 指数退避重试 + 按上游提示的冷却时间等待，最多 5 次 |
+| 连续失败后上游封禁 | 熔断器：命中后短暂停发，避免把账号打进更长的惩罚窗口 |
+| 上游偶发返回 HTML 错误页 | 识别后压成一句可读提示，而不是把 HTML 塞进对话 |
+| 校外访问不到 | 自动拉起 EasyConnect 隧道（`zju-connect`），并做端口级自愈 |
+| 出站内容里的敏感串 | 出站关键字归一化 + 提示信息脱敏 |
+
+这些行为全部来自 `vendor/gateway/`，与 PI-Desktop 版插件、独立网关是**同一份实现**。
+
+## 安装
+
+```
+dsh plugin --profile desktop add "dsh-zhixiaohang-connect"
+```
+
+本机源码目录安装（开发用，注意 `file:` 协议）：
+
+```
+dsh plugin --profile desktop add "file:D:/path/to/dsh-zhixiaohang-connect"
+```
+
+> 用 `link:` 或不加前缀的裸路径安装会得到符号链接，依赖解析会失败（`MODULE_NOT_FOUND`）。必须用 `file:`。
+
+装完重启 DSH，在插件设置里填下面三项即可。
+
+## 配置
+
+### 设置页（推荐）
+
+DSH 的插件设置页会按插件声明的 schema 生成表单：
+
+| 字段 | 默认 | 说明 |
+| --- | --- | --- |
+| `studentId` | 空 | 南航统一身份认证学号。只在需要校园网隧道（校外）时才必须 |
+| `password` | 空 | 统一身份认证密码 |
+| `apiKey` | 空 | 智小航 API Key，从 `token.nuaa.edu.cn` 获取。**必填**，否则上游 401 |
+| `baseUrl` | `https://token.nuaa.edu.cn/v1` | 上游根地址 |
+| `gatewayPort` | `41930` | 进程内网关端口；被占用时自动顺延 4 次，实际端口写进日志 |
+| `rpm` | `28` | 每分钟上游请求上限 |
+| `upstreamTimeoutMs` | `600000` | 单次上游超时（毫秒） |
+| `tunnelEnabled` | `true` | 校外时自动拉校园网隧道 |
+| `tunnelServer` | `v.nuaa.edu.cn` | VPN 服务器 |
+| `tunnelProxyPort` / `tunnelSocksPort` | `11081` / `11080` | 隧道本地代理端口 |
+| `sanitizeOutbound` | `true` | 出站脱敏 |
+| `logLevel` | `info` | `silent` / `error` / `info` / `debug` |
+
+`studentId` / `password` / `apiKey` 带 `role('secret')`，设置页按密钥字段渲染。
+
+### 数据目录
+
+```
+%APPDATA%\dsh-zhixiaohang-connect\
+  config.json      可选，见下
+  gateway.log      运行日志（凭据已做遮蔽）
+  requests.jsonl   每次请求的元数据（路径、状态、耗时；不含正文）
+  .effective\      插件合并后的实际配置（含凭据，仅本机）
+  runtime\         可选的隧道引擎持久位置
+```
+
+用 `ZXH_DSH_HOME` 环境变量可以换目录。
+
+### 可选：`config.json`
+
+平时不需要这个文件。它只在两种情况有用：
+
+1. **从旧配置迁移** —— 把已有的 `config.json` 复制到数据目录，凭据就不用重打一遍；
+2. **调设置页没暴露的高级项** —— `retry.*`、`probe.*`、`vendorInterface`、`campusClient.*`、`sanitize.reminderKeys` 等。
+
+模板见 [`config.example.json`](config.example.json)。
+
+**优先级**（不含糊，也不猜）：设置页里**填了值**的字段覆盖文件 → 设置页留空的字段回退到文件 → 文件没有的用内置默认值。
+
+因为设置页对行为类字段（端口、RPM、超时、隧道开关…）总会带上默认值，实际效果是：**设置页管行为，`config.json` 主要管凭据和高级项**。
+2. **调设置页没暴露的高级项** —— `retry.*`、`probe.*`、`vpnInterface`、`campusClient.*`、`sanitize.reminderKeys` 等。
+> 该文件含明文凭据，已被 `.gitignore` 排除。**永远不要提交。**
+
+## 校园网隧道
+
+隧道引擎是上游 [zju-connect](https://github.com/Mythologyli/zju-connect) v1.3.1（AGPL-3.0）的**未修改**二进制，已随包放在 `bin/zju-connect.exe`，SHA-256：
+
+```
+AEE7D8DBBF4DB98FBFF2B36D657094D95F3F6209DC3168914C62AEA01A8732BE
+```
+
+需要时网关会以 `-server <tunnelServer> -username <studentId> -password <password>` 拉起它，打开本地 HTTP/SOCKS 代理，然后按路径选择 `direct` / `nic` / `tunnel` 三条路由。校内网直连可用时不会去动隧道。
+
+想换版本或重新下载：
+
+```
+powershell -ExecutionPolicy Bypass -File .\bin\install-zju-connect.ps1
+```
+
+也可以把引擎放到数据目录的 `runtime\zju-connect.exe`（优先级更高，升级插件不会丢）。
+
+## 验证状态
+
+已在 Node.js v24.21.0 上跑通离线端到端测试，15/15 通过（真实上游、真实凭据）：
+
+```
+PASS  模块导出 name/inject/Config/apply
+PASS  ctx.effect 注册 4 项
+PASS  provider id = zhixiaohang
+PASS  provider 目录条目
+PASS  model discovery 命名空间
+PASS  进程内网关监听 127.0.0.1:41930
+PASS  写数据目录 gateway.log
+PASS  adapter.listModels() 有模型      :: 19 个
+PASS  registerModelDiscovery 返回模型
+PASS  流式首块是 block-start
+PASS  流式末块是 finish
+PASS  解出可见文本                      :: "你好"
+PASS  finish 不是 error                :: "stop"
+PASS  gateway /v1/models 内容与 adapter 一致
+PASS  卸载后网关已关闭
+==== 15/15 PASS ====
+```
+
+宿主接口按 DeepSeek Harness `0.2.2-rc.5` 核对，参照已发布的 `dsh-doubao-dock`。声明的 `@deepseek-ai/dsh-llm` peer 范围见 `package.json`，不等于已验证全部历史版本。
+
+**已知边界**（诚实说明，不夸大）：
+
+- 上游自己返回 502 时，网关只能重试与降级，无法修复 —— 这是南航服务端的问题。
+- 隧道依赖 EasyConnect 协议，上游改协议就得等 `zju-connect` 跟进。
+- 只在 Windows 上验证过；隧道引擎也只有 Windows amd64 版。
+- `vendor/` 与上游源的差异只有**一处**，见下。
+
+## 与上游网关的差异
+
+为保证可审计，`vendor/gateway/*.js` 逐字节复制自智小航守护网关，**唯一**一处改动是 `/health` 里的自报名，避免用户排障时看到别的插件名：
+
+```diff
+--- a/gateway.js
++++ b/gateway.js
+@@ -817,1 +817,1 @@
+-      plugin: 'local.zhixiaohang-guard',
++      plugin: 'dsh-zhixiaohang-connect',
+```
+
+`vendor/gateway/package.json` 只用于声明该目录为 CommonJS（根 `package.json` 是 `type: module`），不参与逻辑。
+
+想自行核验这份差异：
+
+```
+node -e "const c=require('node:fs').readFileSync('vendor/gateway/gateway.js','utf8').split('\n'); console.log(c.filter(l=>/plugin:|require\(/.test(l)).join('\n'))"
+```
+
+## 安全
+
+- 插件的日志层会把已配置的密码 / API Key / 学号从任何输出里替换成 `***` 再落盘。
+- `requests.jsonl` 只记元数据（路径、上游状态码、耗时、是否中断），**不记请求或响应正文**。
+- 凭据只存在本机：DSH 插件设置（`cordis.patch.yml`）与数据目录的 `.effective\config.json`。
+- 本插件不采集、不上报任何遥测。
+
+## 许可
+
+插件本体 AGPL-3.0，见 [LICENSE](LICENSE)。内嵌的网关代码与 `zju-connect` 二进制各自的许可与来源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

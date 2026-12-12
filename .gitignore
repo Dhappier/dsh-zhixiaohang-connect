@@ -1,0 +1,11 @@
+# 凭据绝不入库
+config.json
+*.local.json
+
+# 运行产物
+node_modules/
+*.log
+data/
+.effective/
+requests.jsonl
+gateway.log

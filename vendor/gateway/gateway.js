@@ -1,0 +1,933 @@
+'use strict';
+
+/**
+ * 本地守护网关：把 PI-Desktop 的 OpenAI 兼容请求转发到南航智小航，
+ * 中间串起 6 个模块（去代理直连 / 私有隧道 / 网卡绑定 / 28RPM 限流 / 乱码净化 / 429 重试）。
+ */
+
+const http = require('node:http');
+const { StringDecoder } = require('node:string_decoder');
+const { createPacer } = require('./rate-limit');
+const sanitize = require('./sanitize');
+const retryLib = require('./retry');
+const transport = require('./transport');
+const { detectSangforInterface, detectTunInterfaces } = require('./net-isolate');
+
+const MAX_BODY_BYTES = 32 * 1024 * 1024;
+const STREAM_FLUSH_THRESHOLD = 96 * 1024;
+const RECENT_REQUEST_LIMIT = 20;
+
+function isRecoverableTunnelError(error) {
+  if (!error) return false;
+  const code = String(error.code || '');
+  if (code === 'EABORTED' || code === 'ETIMEDOUT') return false;
+  if (['ECONNRESET', 'EPIPE', 'ECONNREFUSED', 'ETUNNELSTATUS', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNABORTED', 'ERR_STREAM_PREMATURE_CLOSE'].includes(code)) {
+    return true;
+  }
+  const msg = String(error.message || '');
+  return /socket hang up|proxy CONNECT|reset|ECONN|tunnel/i.test(msg);
+}
+function jsonError(code, message, extra = {}) {
+  return JSON.stringify({
+    error: {
+      message,
+      type: 'zhixiaohang_guard',
+      code,
+      ...extra,
+    },
+  });
+}
+
+function sendJson(res, status, body) {
+  if (res.writableEnded) return false;
+  const payload = Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8');
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': String(payload.length),
+    'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
+  });
+  res.end(payload);
+  return true;
+}
+
+function readRequestBody(req, limit = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let tooLarge = false;
+    req.on('data', (chunk) => {
+      if (tooLarge) return;
+      size += chunk.length;
+      if (size > limit) {
+        tooLarge = true;
+        try { req.pause(); } catch { /* ignore */ }
+        reject(Object.assign(new Error('请求体过大，超过大小限制'), { code: 'EBODYTOOLARGE' }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!tooLarge) resolve(Buffer.concat(chunks));
+    });
+    req.on('error', reject);
+  });
+}
+
+/** SSE 里是否已经出现“真正的正文”（用于空流检测）。 */
+function hasContentPayload(text) {
+  if (/"content"\s*:\s*"[^"\\]/.test(text)) return true;
+  if (/"reasoning_content"\s*:\s*"[^"\\]/.test(text)) return true;
+  if (/"tool_calls"\s*:\s*\[\s*\{/.test(text)) return true;
+  if (/"function_call"\s*:\s*\{/.test(text)) return true;
+  if (/"delta"\s*:\s*"[^"\\]/.test(text)) return true;
+  if (/response\.(?:output_text|function_call_arguments|output_item)\.delta/.test(text)) return true;
+  if (/"type"\s*:\s*"response\.(?:completed|output_item\.done)"/.test(text)) return true;
+  return false;
+}
+
+function isEventStream(headers) {
+  return /text\/event-stream/i.test(String(headers['content-type'] || ''));
+}
+
+function createGateway(options) {
+  const getConfig = options.getConfig || options.config;
+  const log = typeof options.log === 'function' ? options.log : () => {};
+  const tunnel = options.tunnel;
+  const dataPath = typeof options.dataPath === 'string' ? options.dataPath : '';
+
+  const stats = {
+    started: false,
+    port: null,
+    requests: 0,
+    paced: 0,
+    sanitized: 0,
+    outboundRewrites: 0,
+    retries429: 0,
+    circuitWaits: 0,
+    circuitRetries: 0,
+    inputTooLongBlocked: 0,
+    emptyStreamRetries: 0,
+    tunnelRecoveries: 0,
+    routes: { direct: 0, nic: 0, tunnel: 0 },
+    lastProbe: null,
+    lastRoute: null,
+    lastError: '',
+  };
+
+  // 上游熔断器全局共享冷却闸门（400/502/429/503 返回 circuit_open / blocked_until 时协同冷却，避免小请求继续撞墙续期）
+  let circuitState = { blockedUntilMs: 0, code: '', type: '', lastMessage: '', updatedAt: 0 };
+
+  function updateCircuitBreaker(waitMs, { code = '', type = '', message = '', paddingMs = 250, maxDelayMs = 300_000 } = {}) {
+    const clamped = retryLib.clampDelay(waitMs, { minDelayMs: 500, maxDelayMs });
+    const until = Date.now() + clamped + Math.max(0, Number(paddingMs) || 0);
+    if (until > circuitState.blockedUntilMs) {
+      circuitState = {
+        blockedUntilMs: until,
+        code: code || circuitState.code,
+        type: type || circuitState.type,
+        lastMessage: message ? String(message).slice(0, 240) : circuitState.lastMessage,
+        updatedAt: Date.now(),
+      };
+    }
+    return Math.max(0, circuitState.blockedUntilMs - Date.now());
+  }
+
+  async function waitForCircuitCooldown(abortSignal, ctx) {
+    const remaining = circuitState.blockedUntilMs - Date.now();
+    if (remaining <= 0) return true;
+    stats.circuitWaits += 1;
+    ctx.circuitWaitedMs = (ctx.circuitWaitedMs || 0) + remaining;
+    log(`circuit cooldown active (${circuitState.code || circuitState.type || 'circuit_open'}): waiting ${remaining}ms before sending upstream`);
+    return retryLib.cancellableDelay(remaining, abortSignal);
+  }
+
+  // 最近请求的可观测信息（/health 与面板都能看到），并落一行到 requests.jsonl。
+  let lastRequest = null;
+  const recentRequests = [];
+  function recordRequest(record) {
+    lastRequest = record;
+    recentRequests.push(record);
+    if (recentRequests.length > RECENT_REQUEST_LIMIT) recentRequests.shift();
+    if (!dataPath) return;
+    try {
+      const fs = require('node:fs');
+      const path = require('node:path');
+      fs.mkdirSync(dataPath, { recursive: true });
+      const file = path.join(dataPath, 'requests.jsonl');
+      try {
+        if (fs.statSync(file).size > 5 * 1024 * 1024) fs.renameSync(file, `${file}.1`);
+      } catch { /* 还没有文件 */ }
+      fs.appendFileSync(file, `${JSON.stringify(record)}\n`, 'utf8');
+    } catch { /* 记不了不影响转发 */ }
+  }
+
+  let server = null;
+  let pacer = null;
+  let routeCache = { at: 0, route: null };
+  const agentCache = new Map();
+
+  const config = () => getConfig();
+
+  function rateLimit() {
+    const cfg = config().rateLimit;
+    if (!pacer || pacer.rpm() !== cfg.rpm || pacer.windowMs() !== cfg.windowMs) {
+      pacer = createPacer({ rpm: cfg.rpm, windowMs: cfg.windowMs, maxWaiters: cfg.maxWaiters || 512 });
+    }
+    return pacer;
+  }
+
+  /** 直连 Agent：官方 EasyConnect 虚拟网卡存在时绑定它的 IP（模块 3）。 */
+  function directAgent(localAddress) {
+    const key = `direct:${localAddress || '-'}`;
+    if (!agentCache.has(key)) agentCache.set(key, transport.createDirectAgent({ localAddress }));
+    return agentCache.get(key);
+  }
+
+  function tunnelAgent() {
+    const cfg = config().tunnel;
+    const bind = transport.parseBind(cfg.httpBind, '127.0.0.1');
+    const key = `tunnel:${bind.host}:${bind.port}`;
+    if (!agentCache.has(key)) {
+      agentCache.set(key, transport.createTunnelAgent({
+        proxy: { host: bind.host, port: bind.port },
+        connectTimeoutMs: cfg.startTimeoutMs,
+      }));
+    }
+    return agentCache.get(key);
+  }
+
+  function evictTunnelAgent() {
+    for (const [key, cached] of agentCache.entries()) {
+      if (key.startsWith('tunnel:')) {
+        try { if (cached && typeof cached.destroy === 'function') cached.destroy(); } catch { /* ignore */ }
+        agentCache.delete(key);
+      }
+    }
+  }
+
+  function resetAgents() {
+    for (const cached of agentCache.values()) {
+      try { if (cached && typeof cached.destroy === 'function') cached.destroy(); } catch { /* ignore */ }
+    }
+    agentCache.clear();
+    routeCache = { at: 0, route: null };
+  }
+
+  function currentNic() {
+    return detectSangforInterface(config().vpnInterface);
+  }
+
+  function directRoute(nic) {
+    return {
+      kind: nic ? 'nic' : 'direct',
+      agent: directAgent(nic ? nic.address : null),
+      localAddress: nic ? nic.address : null,
+      nicName: nic ? nic.name : null,
+    };
+  }
+
+  function tunnelRoute() {
+    return { kind: 'tunnel', agent: tunnelAgent(), localAddress: null };
+  }
+
+  /**
+   * 选路：先探测直连（有官方虚拟网卡就绑它），不在校园网才按需拉起私有隧道。
+   * 结论缓存 probe.cacheMs，避免每个请求都探测一次。
+   */
+  async function resolveRoute({ forceTunnel = false } = {}) {
+    const cfg = config();
+    const nic = currentNic();
+
+    if (forceTunnel) {
+      const ok = await tunnel.ensureReady('forced by request');
+      if (ok) {
+        stats.routes.tunnel += 1;
+        stats.lastRoute = 'tunnel(forced)';
+        return tunnelRoute();
+      }
+      log(`forced tunnel unavailable: ${tunnel.status().lastError}`);
+    }
+
+    const fresh = routeCache.route && cfg.probe.cacheMs > 0 && (Date.now() - routeCache.at) < cfg.probe.cacheMs;
+    if (fresh) {
+      const cached = routeCache.route;
+      if (cached.kind !== 'tunnel') {
+        stats.routes[cached.kind] += 1;
+        stats.lastRoute = cached.kind;
+        return cached.kind === 'nic' ? directRoute(nic) : cached;
+      }
+      if (tunnel.ready()) {
+        tunnel.touch();
+        stats.routes.tunnel += 1;
+        stats.lastRoute = 'tunnel';
+        return cached;
+      }
+    }
+
+    const probe = await transport.probeEndpoint({
+      baseUrl: cfg.baseUrl,
+      apiKey: cfg.apiKey,
+      timeoutMs: cfg.probe.timeoutMs,
+      agent: directAgent(nic ? nic.address : null),
+    });
+    stats.lastProbe = { ...probe, at: new Date().toISOString(), localAddress: nic ? nic.address : null };
+
+    if (probe.ok) {
+      const route = directRoute(nic);
+      routeCache = { at: Date.now(), route };
+      stats.routes[route.kind] += 1;
+      stats.lastRoute = route.kind;
+      log(`probe: on-campus via ${route.kind}${route.localAddress ? ` (${route.localAddress})` : ''} — status ${probe.status}`);
+      return route;
+    }
+
+    // 上游返回非校园认证页的 HTTP 5xx（如 Nginx 502/504）：说明校内网关已直连可达，
+    // 切勿误判为“不在校园网”去拉起 zju-connect，否则会导致隧道与直连反复横跳。
+    if (probe.serverError && !sanitize.looksOffCampus(probe.sample || '', cfg.sanitize)) {
+      const route = directRoute(nic);
+      const shortShift = Math.max(0, (cfg.probe.cacheMs || 0) - 5_000);
+      routeCache = { at: Date.now() - shortShift, route };
+      stats.routes[route.kind] += 1;
+      stats.lastRoute = `${route.kind}(upstream-${probe.status})`;
+      log(`probe: upstream HTTP ${probe.status} via ${route.kind} — server reachable, skipping tunnel start`);
+      return route;
+    }
+
+    log(`probe: off-campus (${probe.kind}${probe.error ? `/${probe.error}` : ''}, status ${probe.status})`);
+    if (cfg.tunnel.enabled) {
+      const ok = await tunnel.ensureReady(`probe:${probe.kind}`);
+      if (ok) {
+        const route = tunnelRoute();
+        routeCache = { at: Date.now(), route };
+        stats.routes.tunnel += 1;
+        stats.lastRoute = 'tunnel';
+        return route;
+      }
+    }
+
+    // 隧道也起不来：仍然直连（会被净化模块换成一句明确提示）
+    const route = directRoute(nic);
+    routeCache = { at: Date.now(), route };
+    stats.lastRoute = `${route.kind}(off-campus)`;
+    return route;
+  }
+
+  function buildUpstreamHeaders(req) {
+    const cfg = config();
+    const headers = transport.sanitizeRequestHeaders(req.headers);
+    headers['accept-encoding'] = 'identity';
+    headers.authorization = `Bearer ${cfg.apiKey}`;
+    if (!headers['content-type']) headers['content-type'] = 'application/json';
+    headers['user-agent'] = 'zhixiaohang-guard/1.0 (+PI-Desktop)';
+    return headers;
+  }
+
+  function sanitizedResponse(res, { rawText = '', reason = 'off-campus', upstreamStatus = 0, route = 'unknown' } = {}) {
+    const cfg = config();
+    const serverFailure = upstreamStatus >= 500 && upstreamStatus < 600;
+    const notice = serverFailure
+      ? `⚠️ 智小航：上游服务返回 HTTP ${upstreamStatus}，不是正常 API 响应。此错误不代表凭据无效；请稍后重试，持续失败请联系校方服务管理员。`
+      : (cfg.sanitize.enabled ? sanitize.composeNotice(rawText, cfg.sanitize) : cfg.sanitize.notice);
+    stats.sanitized += 1;
+    stats.lastError = `upstream HTTP ${upstreamStatus} via ${route}: ${serverFailure ? 'server error page' : reason}`;
+    log(`sanitized upstream response (${reason}, HTTP ${upstreamStatus}, route=${route}) → notice (${notice.length} chars)`);
+    return sendJson(res, serverFailure ? upstreamStatus : 502, jsonError(
+      serverFailure ? 'ZHIXIAOHANG_UPSTREAM_ERROR' : 'ZHIXIAOHANG_OFF_CAMPUS',
+      notice,
+      { reason: serverFailure ? 'upstream-http-error' : reason, upstreamStatus, route },
+    ));
+  }
+
+  function forwardBuffered(res, status, headers, buffer) {
+    if (res.writableEnded) return false;
+    const outHeaders = {
+      'content-type': headers['content-type'] || 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      'content-length': String(buffer.length),
+    };
+    res.writeHead(status, outHeaders);
+    res.end(buffer);
+    return true;
+  }
+
+  /**
+   * SSE 转发：在收到第一段“真正的正文”之前先缓冲，这样空流 / HTML 才能安全重试；
+   * 一旦开始给客户端写字节就不再重试。
+   * @returns {Promise<{ sent: boolean, empty: boolean, sample: string }>}
+   */
+  function pumpStream(upstreamRes, res, abort, { stripMarker = false } = {}) {
+    return new Promise((resolve) => {
+      const decoder = new StringDecoder('utf8');
+      const cleaner = stripMarker ? sanitize.createOutboundMarkerStreamCleaner() : null;
+      let buffered = [];
+      let bufferedBytes = 0;
+      let text = '';
+      let sent = false;
+      let finished = false;
+
+      const finish = (result) => {
+        if (finished) return;
+        finished = true;
+        upstreamRes.removeListener('data', onData);
+        upstreamRes.removeListener('end', onEnd);
+        upstreamRes.removeListener('error', onError);
+        resolve(result);
+      };
+
+      const flush = () => {
+        if (sent || res.writableEnded) return;
+        sent = true;
+        res.writeHead(upstreamRes.statusCode || 200, {
+          'content-type': upstreamRes.headers['content-type'] || 'text/event-stream; charset=utf-8',
+          'access-control-allow-origin': '*',
+          'cache-control': 'no-cache, no-store',
+          connection: 'keep-alive',
+          'x-accel-buffering': 'no',
+        });
+        for (const chunk of buffered) res.write(chunk);
+        buffered = [];
+        bufferedBytes = 0;
+      };
+
+      const emitOutChunk = (outBuf) => {
+        if (!outBuf || outBuf.length === 0) return;
+        if (!sent) {
+          buffered.push(outBuf);
+          bufferedBytes += outBuf.length;
+          if (hasContentPayload(text) || bufferedBytes >= STREAM_FLUSH_THRESHOLD) flush();
+          return;
+        }
+        if (!res.writableEnded) res.write(outBuf);
+      };
+
+      function onData(chunk) {
+        const decoded = decoder.write(chunk);
+        if (!cleaner) {
+          text += decoded;
+          emitOutChunk(chunk);
+          return;
+        }
+        const cleaned = cleaner.push(decoded);
+        text += cleaned;
+        if (cleaned) emitOutChunk(Buffer.from(cleaned, 'utf8'));
+      }
+
+      function onEnd() {
+        const tailDecoded = decoder.end();
+        if (!cleaner) {
+          text += tailDecoded;
+        } else {
+          const cleanedTail = cleaner.push(tailDecoded) + cleaner.flush();
+          text += cleanedTail;
+          if (cleanedTail) {
+            if (!sent) {
+              const tailBuf = Buffer.from(cleanedTail, 'utf8');
+              buffered.push(tailBuf);
+              bufferedBytes += tailBuf.length;
+            } else if (!res.writableEnded) {
+              res.write(Buffer.from(cleanedTail, 'utf8'));
+            }
+          }
+        }
+        if (!sent) {
+          if (hasContentPayload(text)) {
+            flush();
+            if (!res.writableEnded) res.end();
+            finish({ sent: true, empty: false, sample: text.slice(0, 400) });
+            return;
+          }
+          finish({ sent: false, empty: true, sample: text.slice(0, 400) });
+          return;
+        }
+        if (!res.writableEnded) res.end();
+        finish({ sent: true, empty: false, sample: text.slice(0, 400) });
+      }
+
+      function onError(error) {
+        if (!sent) {
+          finish({ sent: false, empty: true, sample: `${text.slice(0, 200)} [${error && error.message}]` });
+          return;
+        }
+        if (!res.writableEnded) res.destroy(error);
+        finish({ sent: true, empty: false, sample: '' });
+      }
+
+      upstreamRes.on('data', onData);
+      upstreamRes.on('end', onEnd);
+      upstreamRes.on('error', onError);
+      if (abort.signal.aborted) onError(new Error('aborted'));
+    });
+  }
+
+  async function handleExchange(req, res, ctx = {}) {
+    const cfg = config();
+    const url = req.url || '/';
+    const parsed = new URL(url, 'http://127.0.0.1');
+    const pathname = parsed.pathname;
+    if (req.method === 'OPTIONS') {
+      if (res.writableEnded) return true;
+      res.writeHead(204, {
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'GET, POST, OPTIONS',
+        'access-control-allow-headers': 'Content-Type, Authorization, X-Requested-With, baggage, sentry-trace',
+        'access-control-max-age': '86400',
+      });
+      res.end();
+      return true;
+    }
+
+
+    if (pathname === '/' || pathname === '/healthz' || pathname === '/health' || pathname === '/status') {
+      return sendJson(res, 200, { ...statusSnapshot(), lastRequest });
+    }
+
+    // PAC：只把校内域名指到浏览客户端，其余 DIRECT（不污染其它流量）
+    // 校内 VPN 浏览客户端：由插件持有进程，双击入口只是调这几个端点。
+    // 注意：与 API 隧道(11080/11081)完全独立——这里起的是 11090/11091 的另一个 zju-connect。
+    if (pathname === '/proxy.pac') {
+      const vpn = options.vpn;
+      const body = vpn && typeof vpn.pac === 'function'
+        ? await vpn.pac()
+        : 'function FindProxyForURL(url, host) { return "DIRECT"; }';
+      if (res.writableEnded) return false;
+      res.writeHead(200, {
+        'content-type': 'application/x-ns-proxy-autoconfig; charset=utf-8',
+        'content-length': String(Buffer.byteLength(body)),
+        'cache-control': 'no-store',
+      });
+      res.end(body);
+      return true;
+    }
+
+    if (pathname === '/vpn/api-tunnel-stop') {
+      const vpn = options.vpn;
+      if (!vpn || typeof vpn.stopApiTunnel !== 'function') {
+        return sendJson(res, 501, jsonError('vpn_unavailable', '当前插件版本不支持该操作'));
+      }
+      const result = await vpn.stopApiTunnel();
+      return sendJson(res, 200, result);
+    }
+
+    if (pathname === '/vpn/status' || pathname === '/vpn/start' || pathname === '/vpn/stop') {
+      const vpn = options.vpn;
+      if (!vpn) return sendJson(res, 501, jsonError('vpn_unavailable', '当前插件版本不支持校内 VPN 客户端'));
+      if (pathname === '/vpn/status') {
+        const snapshot = await vpn.status();
+        return sendJson(res, 200, { ok: true, ...snapshot });
+      }
+      if (pathname === '/vpn/start') {
+        const started = await vpn.start();
+        return sendJson(res, started.ok ? 200 : 502, started);
+      }
+      const stopped = await vpn.stop();
+      return sendJson(res, 200, stopped);
+    }
+    if (!pathname.startsWith('/v1/')) {
+      return sendJson(res, 404, jsonError('not_found', `智小航网关不处理 ${pathname}`));
+    }
+    if (!cfg.apiKey) {
+      return sendJson(res, 401, jsonError('missing_api_key',
+        '⚠️ 智小航：config.json 里 apiKey 为空，请填写智小航 API Key 后保存（插件会自动重载）'));
+    }
+
+    let body;
+    try {
+      body = await readRequestBody(req);
+    } catch (error) {
+      return sendJson(res, 413, jsonError('payload_too_large', `请求体过大：${error && error.message}`));
+    }
+
+    // 本地保守超长输入保护（仅在极保守下界估算明显超限时拦截，避免触发上游全局熔断连累其他请求）
+    if (req.method === 'POST' && body.length > 0 && cfg.sanitize.maxInputTokens > 0) {
+      const lengthCheck = sanitize.estimateInputTokensLowerBound(body, cfg.sanitize.maxInputTokens);
+      if (lengthCheck.exceeded) {
+        stats.inputTooLongBlocked += 1;
+        ctx.upstreamStatus = 400;
+        ctx.localBlocked = 'context_length_exceeded';
+        stats.lastError = `local input length guard: estimated >= ${lengthCheck.estimatedTokens} tokens (limit ${lengthCheck.limit})`;
+        log(stats.lastError);
+        return sendJson(res, 400, {
+          error: {
+            message: `⚠️ 智小航网关本地拦截：当前请求上下文估算至少约 ${lengthCheck.estimatedTokens} tokens，已明显超过上限 ${lengthCheck.limit} tokens。已提前拦截以防触发上游全局熔断连累其他请求，请先执行 /compact 压缩或 /new 新建会话（可在配置面板调整上限，填 0 关闭）。`,
+            type: 'invalid_request_error',
+            code: 'context_length_exceeded',
+            estimated_tokens_lower_bound: lengthCheck.estimatedTokens,
+            limit: lengthCheck.limit,
+          },
+        });
+      }
+    }
+
+    let restoreOutboundMarker = false;
+    if (body.length > 0) {
+      const rewritten = sanitize.rewriteOutboundPayload(body, cfg.sanitize);
+      if (rewritten.count > 0) {
+        body = rewritten.body;
+        restoreOutboundMarker = rewritten.restoreMarker;
+        stats.outboundRewrites += 1;
+        ctx.outboundRewrites = rewritten.count;
+        log(`outbound keyword guard: normalized ${rewritten.count} match(es) in ${pathname}`);
+      }
+    }
+
+    const abort = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) abort.abort(); });
+
+    // 若上游正处于熔断冷却期，先在限流之外等待，避免白占 RPM 配额或提前撞墙续期
+    if (cfg.retry.circuitBreakerEnabled !== false) {
+      const ready = await waitForCircuitCooldown(abort.signal, ctx);
+      if (!ready) return undefined;
+    }
+
+    const limiter = rateLimit();
+    const waitStartedAt = Date.now();
+    const admitted = await limiter.acquire(abort.signal);
+    if (!admitted) return undefined;
+    if (Date.now() - waitStartedAt > 50) stats.paced += 1;
+
+    const suffix = pathname.slice(3); // '/v1' 之后的部分，例如 '/chat/completions'
+    const targetUrl = `${cfg.baseUrl}${suffix}${parsed.search}`;
+    const headers = buildUpstreamHeaders(req);
+
+    let attempt429 = 0;
+    let attemptCircuit = 0;
+    let emptyRetries = 0;
+    let tunnelForced = false;
+    let networkRetried = false;
+    let tunnelRecovered = false;
+
+    for (;;) {
+      if (abort.signal.aborted) return undefined;
+      if (cfg.retry.circuitBreakerEnabled !== false) {
+        const ready = await waitForCircuitCooldown(abort.signal, ctx);
+        if (!ready) return undefined;
+      }
+      const route = await resolveRoute({ forceTunnel: tunnelForced });
+      ctx.route = route.kind;
+      if (route.kind === 'tunnel') tunnel.touch();
+
+      let upstream;
+      try {
+        upstream = await transport.sendUpstream({
+          url: targetUrl,
+          method: req.method,
+          headers,
+          body: body.length > 0 ? body : null,
+          agent: route.agent,
+          timeoutMs: cfg.upstreamTimeoutMs,
+          signal: abort.signal,
+        });
+      } catch (error) {
+        const code = (error && (error.code || error.message)) || 'unknown';
+        const detail = (error && error.message) || '';
+        stats.lastError = `upstream error via ${route.kind}: ${code}${detail && detail !== code ? ` — ${detail}` : ''}`;
+        log(stats.lastError);
+        if (abort.signal.aborted) return undefined;
+        if (!networkRetried && route.kind !== 'tunnel' && cfg.tunnel.enabled) {
+          networkRetried = true;
+          tunnelForced = true;
+          continue;
+        }
+        if (!tunnelRecovered && route.kind === 'tunnel' && isRecoverableTunnelError(error)) {
+          tunnelRecovered = true;
+          stats.tunnelRecoveries += 1;
+          evictTunnelAgent();
+          routeCache = { at: 0, route: null };
+          const nic = currentNic();
+          const quickProbe = await transport.probeEndpoint({
+            baseUrl: cfg.baseUrl,
+            apiKey: cfg.apiKey,
+            timeoutMs: Math.min(2_500, cfg.probe.timeoutMs),
+            agent: directAgent(nic ? nic.address : null),
+          });
+          if (quickProbe.ok || (quickProbe.serverError && !sanitize.looksOffCampus(quickProbe.sample || '', cfg.sanitize))) {
+            const fallback = directRoute(nic);
+            routeCache = { at: Date.now(), route: fallback };
+            tunnelForced = false;
+            log(`tunnel error (${code}) — direct route reachable (${quickProbe.status}), falling back to ${fallback.kind}`);
+            continue;
+          }
+          const bind = transport.parseBind(cfg.tunnel.httpBind, '127.0.0.1');
+          const portAlive = bind.port > 0
+            ? await transport.waitForPort(bind.host, bind.port, { timeoutMs: 600, intervalMs: 150 })
+            : false;
+          if (!portAlive && tunnel && typeof tunnel.ensureReady === 'function') {
+            if (typeof tunnel.stop === 'function') {
+              try { await tunnel.stop('self-heal-dead-port'); } catch { /* ignore */ }
+            }
+            const restarted = await tunnel.ensureReady('self-heal-reconnect');
+            if (restarted) {
+              log(`tunnel port down (${code}) — restarted private tunnel and retrying once`);
+              tunnelForced = true;
+              continue;
+            }
+          } else if (portAlive) {
+            log(`tunnel connection reset (${code}) — evicted stale socket pool and retrying once`);
+            tunnelForced = true;
+            continue;
+          }
+        }
+        const tunnelStatus = tunnel && typeof tunnel.status === 'function' ? tunnel.status() : null;
+        const tunnelHint = tunnelStatus && tunnelStatus.hint ? ` ${tunnelStatus.hint}` : '';
+        const tuns = detectTunInterfaces();
+        const tunHint = tuns.length > 0
+          ? `（检测到 TUN 虚拟网卡 ${tuns.map((t) => t.name).join(', ')}，环境变量清理无法绕过驱动层 TUN，建议将 *.nuaa.edu.cn 加入直连规则）`
+          : '';
+        return sendJson(res, 502, jsonError('upstream_unreachable',
+          `⚠️ 智小航：无法连接上游（${code}）。${tunnelHint || '若在校外请检查配置面板的学号/密码，让私有隧道能登录 EasyConnect。'}${tunHint}`));
+      }
+
+      const upstreamRes = upstream.res;
+      const status = upstreamRes.statusCode || 0;
+      ctx.upstreamStatus = status;
+      const contentType = String(upstreamRes.headers['content-type'] || '');
+      const serverFailure = status >= 500 && status < 600;
+
+      // ---- 上游熔断器 / 429 容量冷却：全局共享冷却闸门 + 有限重试（模块 6） ----
+      if ((status === 400 || status === 429 || status === 502 || status === 503) && !sanitize.isHtmlContentType(contentType)) {
+        const { buffer } = await transport.readBody(upstreamRes, 256 * 1024);
+        const bodyText = buffer.toString('utf8');
+        if (cfg.retry.circuitBreakerEnabled !== false) {
+          const circuit = retryLib.parseCircuitSignal({ status, headers: upstreamRes.headers, bodyText });
+          if (circuit && circuit.isCircuit) {
+            const fallbackMs = Math.max(5_000, cfg.retry.hintlessBaseDelayMs || 5_000);
+            const waitMs = circuit.waitMs !== undefined ? circuit.waitMs : fallbackMs;
+            const actualWaitMs = updateCircuitBreaker(waitMs, {
+              code: circuit.code,
+              type: circuit.type,
+              message: circuit.message,
+              paddingMs: cfg.retry.circuitPaddingMs,
+              maxDelayMs: cfg.retry.maxDelayMs,
+            });
+            stats.lastError = `upstream circuit open (HTTP ${status}, ${circuit.code || circuit.type}): cooldown ${Math.ceil(actualWaitMs / 1000)}s`;
+            const maxCircuitRetries = Number.isFinite(cfg.retry.circuitMaxRetries) ? cfg.retry.circuitMaxRetries : 1;
+            if (attemptCircuit < maxCircuitRetries) {
+              attemptCircuit += 1;
+              stats.circuitRetries += 1;
+              log(`circuit breaker open (HTTP ${status}, ${circuit.code || circuit.type}): shared cooldown ${actualWaitMs}ms — retry ${attemptCircuit}/${maxCircuitRetries}`);
+              continue;
+            }
+            log(`circuit breaker open (HTTP ${status}, ${circuit.code || circuit.type}): retry budget exhausted (${attemptCircuit}/${maxCircuitRetries}) — forwarding upstream error`);
+            return forwardBuffered(res, status, upstreamRes.headers, buffer);
+          }
+        }
+        if (status === 429 || status === 503) {
+          const capacity = retryLib.isCapacityFailure({ status, bodyText });
+          if (capacity) {
+            const hintMs = retryLib.parseRetryAfterMs({ headers: upstreamRes.headers, bodyText });
+            if (hintMs !== undefined || cfg.retry.hintlessBackoff) {
+              if (attempt429 < cfg.retry.maxRetries) {
+                attempt429 += 1;
+                const plan = retryLib.planDelay(attempt429, hintMs, cfg.retry);
+                stats.retries429 += 1;
+                log(`429 cooldown (${plan.source}): waiting ${plan.delayMs}ms — attempt ${attempt429}/${cfg.retry.maxRetries}`);
+                const slept = await retryLib.cancellableDelay(plan.delayMs, abort.signal);
+                if (!slept) return undefined;
+                continue;
+              }
+              log(`429 cooldown: retry budget exhausted (${attempt429}/${cfg.retry.maxRetries}) — returning upstream error`);
+            }
+          }
+        }
+        if (serverFailure && (sanitize.looksLikeHtml(sanitize.maybeJsonText(bodyText)) || sanitize.looksOffCampus(bodyText, cfg.sanitize))) {
+          return sanitizedResponse(res, { rawText: bodyText, reason: 'html', upstreamStatus: status, route: route.kind });
+        }
+        if (retryLib.parseInputLengthExceeded({ status, bodyText })) {
+          stats.lastError = 'upstream HTTP 400: input length exceeded (not retried)';
+          log(stats.lastError);
+        }
+        return forwardBuffered(res, status, upstreamRes.headers, buffer);
+      }
+      // ---- 校外 HTML / 乱码拦截（模块 5） ----
+      if (sanitize.isHtmlContentType(contentType)) {
+        const { buffer } = await transport.readBody(upstreamRes, 512 * 1024);
+        stats.lastError = 'upstream returned text/html';
+        if (!serverFailure && route.kind !== 'tunnel' && cfg.tunnel.enabled && !tunnelForced) {
+          tunnelForced = true;
+          networkRetried = true;
+          continue;
+        }
+        return sanitizedResponse(res, { rawText: buffer.toString('utf8'), reason: 'html', upstreamStatus: status, route: route.kind });
+      }
+
+      // ---- SSE 流 ----
+      if (isEventStream(upstreamRes.headers)) {
+        const pump = await pumpStream(upstreamRes, res, abort, { stripMarker: restoreOutboundMarker });
+        if (!pump.sent) {
+          const looksHtml = sanitize.looksLikeHtml(pump.sample) || sanitize.looksOffCampus(pump.sample, cfg.sanitize);
+          if (looksHtml) {
+            if (!serverFailure && route.kind !== 'tunnel' && cfg.tunnel.enabled && !tunnelForced) {
+              tunnelForced = true;
+              networkRetried = true;
+              continue;
+            }
+            return sanitizedResponse(res, { rawText: pump.sample, reason: 'html-stream', upstreamStatus: status, route: route.kind });
+          }
+          if (pump.empty) {
+            if (emptyRetries < cfg.retry.emptyStreamRetries) {
+              emptyRetries += 1;
+              stats.emptyStreamRetries += 1;
+              log(`empty stream detected — retrying (${emptyRetries}/${cfg.retry.emptyStreamRetries})`);
+              await retryLib.cancellableDelay(Math.min(3000, cfg.retry.minDelayMs), abort.signal);
+              continue;
+            }
+            if (route.kind !== 'tunnel' && cfg.tunnel.enabled && !tunnelForced) {
+              tunnelForced = true;
+              networkRetried = true;
+              continue;
+            }
+            return sendJson(res, 502, jsonError('empty_stream',
+              '⚠️ 智小航：上游返回了空响应流（可能处于冷却或隧道异常），已重试仍为空，请稍后再试'));
+          }
+        }
+        return undefined;
+      }
+
+      // ---- 普通 JSON / 文本：先读完再判断是否乱码 ----
+      const { buffer } = await transport.readBody(upstreamRes);
+      let outBuffer = buffer;
+      let text = buffer.toString('utf8');
+      if (restoreOutboundMarker && !serverFailure) {
+        const restored = sanitize.stripOutboundMarker(text);
+        if (restored !== text) {
+          text = restored;
+          outBuffer = Buffer.from(restored, 'utf8');
+        }
+      }
+      const garbage = sanitize.looksOffCampus(text, cfg.sanitize) || sanitize.looksLikeHtml(text)
+        || (serverFailure && sanitize.looksLikeHtml(sanitize.maybeJsonText(text)));
+      if (garbage) {
+        stats.lastError = 'upstream returned garbage/login page';
+        if (!serverFailure && route.kind !== 'tunnel' && cfg.tunnel.enabled && !tunnelForced) {
+          tunnelForced = true;
+          networkRetried = true;
+          continue;
+        }
+        return sanitizedResponse(res, { rawText: text, reason: 'garbage', upstreamStatus: status, route: route.kind });
+      }
+      return forwardBuffered(res, status, upstreamRes.headers, outBuffer);
+    }
+  }
+
+  function statusSnapshot() {
+    const cfg = config();
+    const nic = currentNic();
+    return {
+      plugin: 'dsh-zhixiaohang-connect',
+      listening: stats.started,
+      port: stats.port,
+      baseUrl: cfg.baseUrl,
+      apiKeyPresent: Boolean(cfg.apiKey),
+      credentialsPresent: Boolean(cfg.studentId && cfg.password),
+      rateLimit: { rpm: cfg.rateLimit.rpm, windowMs: cfg.rateLimit.windowMs, admitted: pacer ? pacer.admitted() : 0, waiting: pacer ? pacer.waiting() : 0 },
+      sanitize: {
+        enabled: cfg.sanitize.enabled,
+        notice: cfg.sanitize.notice,
+        outboundEnabled: cfg.sanitize.outboundEnabled !== false,
+        outboundKeywords: cfg.sanitize.outboundKeywords || [],
+        maxInputTokens: cfg.sanitize.maxInputTokens || 0,
+      },
+      retry: cfg.retry,
+      circuitBreaker: {
+        enabled: cfg.retry.circuitBreakerEnabled !== false,
+        open: circuitState.blockedUntilMs > Date.now(),
+        remainingMs: Math.max(0, circuitState.blockedUntilMs - Date.now()),
+        blockedUntil: circuitState.blockedUntilMs > Date.now() ? new Date(circuitState.blockedUntilMs).toISOString() : null,
+        code: circuitState.code || null,
+        type: circuitState.type || null,
+      },
+      counters: {
+        requests: stats.requests,
+        paced: stats.paced,
+        sanitized: stats.sanitized,
+        outboundRewrites: stats.outboundRewrites,
+        retries429: stats.retries429,
+        circuitWaits: stats.circuitWaits,
+        circuitRetries: stats.circuitRetries,
+        inputTooLongBlocked: stats.inputTooLongBlocked,
+        emptyStreamRetries: stats.emptyStreamRetries,
+        tunnelRecoveries: stats.tunnelRecoveries,
+        routes: stats.routes,
+      },
+      vpnInterface: nic ? { name: nic.name, address: nic.address, reason: nic.reason } : null,
+      tunInterfaces: detectTunInterfaces(),
+      tunnel: tunnel ? tunnel.status() : null,
+      lastProbe: stats.lastProbe,
+      lastRoute: stats.lastRoute,
+      lastRequest,
+      recentRequests: recentRequests.slice(),
+      lastError: stats.lastError,
+      configWarnings: cfg.warnings || [],
+    };
+  }
+
+  function handle(req, res) {
+    stats.requests += 1;
+    const ctx = { at: new Date().toISOString(), path: String(req.url || ''), startedAt: Date.now(), route: '', upstreamStatus: 0, aborted: false };
+    res.on('close', () => { if (!res.writableEnded) ctx.aborted = true; });
+    void Promise.resolve()
+      .then(() => handleExchange(req, res, ctx))
+      .catch((error) => {
+        stats.lastError = (error && error.message) || 'unknown error';
+        log(`gateway handler failed: ${stats.lastError}`);
+        if (error && error.code === 'EBODYTOOLARGE') {
+          try { sendJson(res, 413, jsonError('payload_too_large', error.message)); } catch { /* ignore */ }
+          return;
+        }
+        try { sendJson(res, 500, jsonError('gateway_error', `智小航网关内部错误：${stats.lastError}`)); } catch { /* ignore */ }
+      })
+      .finally(() => {
+        if (ctx.path === '/' || ctx.path.startsWith('/health')) return;
+        ctx.ms = Date.now() - ctx.startedAt;
+        delete ctx.startedAt;
+        recordRequest(ctx);
+      });
+  }
+
+  function listen(ports) {
+    return new Promise((resolve, reject) => {
+      const candidates = Array.isArray(ports) ? ports : [ports];
+      const attempt = (index) => {
+        if (index >= candidates.length) { reject(new Error('no candidate port could be bound')); return; }
+        const local = http.createServer(handle);
+        local.once('error', (error) => {
+          if (error && error.code === 'EADDRINUSE') { attempt(index + 1); return; }
+          reject(error);
+        });
+        local.listen(candidates[index], '127.0.0.1', () => {
+          local.removeAllListeners('error');
+          local.on('error', (error) => log(`gateway server error: ${error && error.message}`));
+          server = local;
+          stats.started = true;
+          stats.port = local.address().port;
+          log(`gateway listening on 127.0.0.1:${stats.port}`);
+          resolve(stats.port);
+        });
+      };
+      attempt(0);
+    });
+  }
+
+  function close() {
+    if (!server) return;
+    try { server.close(); } catch { /* ignore */ }
+    server = null;
+    stats.started = false;
+    resetAgents();
+  }
+
+  return {
+    listen,
+    close,
+    statusSnapshot,
+    handle,
+    stats,
+    resolveRoute,
+    resetAgents,
+    pacer: () => pacer,
+    setRouteCache: (value) => { routeCache = value; },
+  };
+}
+
+module.exports = { createGateway, jsonError, hasContentPayload, isEventStream };

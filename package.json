@@ -1,0 +1,54 @@
+{
+  "name": "dsh-zhixiaohang-connect",
+  "version": "0.2.0",
+  "displayName": "智小航 Connect",
+  "description": "在 DeepSeek Harness 里自带智小航（南航 token.nuaa.edu.cn）provider：进程内网关负责 28 RPM 排队、429 冷却重试、熔断、出站脱敏与校园网隧道，装完即用，不依赖其他应用。",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": "./dist/index.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "dist",
+    "vendor",
+    "bin",
+    "cordis.patch.yml",
+    "config.example.json",
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.9.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "zhixiaohang",
+    "nuaa",
+    "llm-adapter"
+  ],
+  "license": "AGPL-3.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Dhappier/dsh-zhixiaohang-connect.git"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.19.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-llm": {
+      "optional": true
+    }
+  }
+}

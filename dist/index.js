@@ -1,0 +1,371 @@
+/**
+ * 智小航 Connect —— DeepSeek Harness 插件入口（自包含）。
+ *
+ * 功能与 PI-Desktop 的 local.zhixiaohang-guard 插件同源：网关代码逐字节内嵌在
+ * vendor/gateway/（CommonJS、零第三方依赖），在 DSH 自己的进程里启动并监听
+ * 127.0.0.1 的一个回环端口，adapter 只负责「DSH 协议 ↔ OpenAI 兼容 HTTP」翻译。
+ *
+ * 因此本插件：
+ *   - 不需要 PI-Desktop，也不需要单独的网关进程或开机自启；
+ *   - 28 RPM 排队、429 冷却重试、熔断、出站脱敏、校园网隧道全部沿用同一份实现。
+ *
+ * 数据目录（日志、requests.jsonl、可选的迁移用 config.json、隧道引擎）：
+ *   %APPDATA%\dsh-zhixiaohang-connect   （可用 ZXH_DSH_HOME 覆盖）
+ *
+ * 协议来源：dsh-doubao-dock 的 dist/index.d.ts（DSH 0.2.2-rc.5）。
+ */
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import z from '@deepseek-ai/schemastery';
+import { createZhixiaohangAdapter, PROVIDER_ID } from './adapter.js';
+
+const require = createRequire(import.meta.url);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+/** 包根目录：dist/ 的上一层。隧道引擎与迁移用配置都按它解析。 */
+export const PACKAGE_ROOT = path.resolve(HERE, '..');
+
+/* 内嵌网关：与 PI 插件、独立网关是同一份文件，零第三方依赖。 */
+const { DEFAULTS, merge, loadConfig } = require('../vendor/gateway/config.js');
+const { createGateway } = require('../vendor/gateway/gateway.js');
+const { TunnelManager } = require('../vendor/gateway/tunnel.js');
+
+export const name = 'dsh-zhixiaohang-connect';
+
+/** 声明依赖的宿主服务；没有 llm 就无法注册 provider。 */
+export const inject = ['llm'];
+
+/** 默认端口避开 41900（PI 插件网关）与 41920（旧的独立网关）。 */
+const DEFAULT_GATEWAY_PORT = 41930;
+/** 端口被占用时向后顺延的次数。 */
+const PORT_CANDIDATE_COUNT = 5;
+
+export const Config = z.object({
+  enabled: z.boolean().default(true).description('启用智小航模型服务'),
+  studentId: z
+    .string()
+    .default('')
+    .role('secret')
+    .description('南航统一身份认证学号（校园网隧道登录用；留在校内网时可不填）'),
+  password: z.string().default('').role('secret').description('南航统一身份认证密码'),
+  apiKey: z.string().default('').role('secret').description('智小航 API Key，从 token.nuaa.edu.cn 获取'),
+  baseUrl: z.string().default(DEFAULTS.baseUrl).description('智小航 API 根地址'),
+  gatewayPort: z
+    .number()
+    .default(DEFAULT_GATEWAY_PORT)
+    .description('进程内网关口令端口（被占用时自动顺延，日志会写明实际端口）'),
+  rpm: z.number().default(DEFAULTS.rateLimit.rpm).description('每分钟上游请求上限'),
+  upstreamTimeoutMs: z.number().default(DEFAULTS.upstreamTimeoutMs).description('单次上游请求超时（毫秒）'),
+  tunnelEnabled: z.boolean().default(true).description('校外时自动拉起校园网 EasyConnect 隧道'),
+  tunnelServer: z.string().default(DEFAULTS.tunnel.server).description('VPN 服务器地址'),
+  tunnelProxyPort: z.number().default(11081).description('隧道本地 HTTP 代理端口'),
+  tunnelSocksPort: z.number().default(11080).description('隧道本地 SOCKS5 代理端口'),
+  sanitizeOutbound: z.boolean().default(true).description('出站关键字与上游提示信息脱敏'),
+  logLevel: z.string().default('info').description('日志级别：silent / error / info / debug'),
+});
+
+/* ------------------------------------------------------------------ 数据目录 */
+
+/** DSH 侧的数据目录；沿用 doubao-dock 的 %APPDATA% 约定。 */
+export function resolveDataDir(env = process.env) {
+  const override = env.ZXH_DSH_HOME;
+  if (typeof override === 'string' && override.trim() !== '') return path.resolve(override.trim());
+  const base = env.APPDATA || env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config');
+  return path.join(base, 'dsh-zhixiaohang-connect');
+}
+
+/* --------------------------------------------------------------------- 日志 */
+
+const LEVEL_RANK = { silent: 0, error: 1, info: 2, debug: 3 };
+
+function createLogger(dataDir, level, secrets) {
+  const min = LEVEL_RANK[String(level || 'info').toLowerCase()] ?? LEVEL_RANK.info;
+  let sink = null;
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    sink = fs.createWriteStream(path.join(dataDir, 'gateway.log'), { flags: 'a' });
+  } catch {
+    /* 只写控制台：数据目录不可写不该让插件起不来。 */
+  }
+  /** 日志绝不落凭据：把已配置的密钥值替换掉再写。 */
+  const redact = (text) => {
+    let out = String(text);
+    for (const value of secrets) {
+      if (typeof value === 'string' && value.length >= 4) out = out.split(value).join('***');
+    }
+    return out;
+  };
+  return (kind, message) => {
+    const rank = LEVEL_RANK[kind] ?? LEVEL_RANK.info;
+    if (rank > min) return;
+    const line = redact(`[${new Date().toISOString()}] [${kind}] ${message}`);
+    if (kind === 'error') console.error(`[zhixiaohang] ${message}`);
+    else if (rank <= LEVEL_RANK.info) console.log(`[zhixiaohang] ${message}`);
+    try {
+      sink?.write(`${line}\n`);
+    } catch {
+      /* 磁盘满或被锁时忽略 */
+    }
+  };
+}
+
+/* --------------------------------------------------------- 配置装载与迁移 */
+
+function readJsonIfExists(file) {
+  try {
+    if (!fs.existsSync(file)) return null;
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 把 DSH 设置页填的值叠到「数据目录里的 config.json」（如果存在）之上。
+ *
+ * 语义（不猜、不含糊）：
+ *   - 非空字符串才覆盖 —— 设置页留空视为「没填」，回退到 config.json；
+ *   - 布尔与数字永远是显式值，直接覆盖；
+ *   - 空白的 config.json 会被丢弃。
+ *
+ * 归一化仍交给网关自己的 loader（loadConfig），与 PI 插件、独立网关同一套校验，
+ * 所以这里不重复实现任何默认值与范围钳制。
+ */
+export function buildEffectiveConfig(pluginConfig, dataDir, effectiveDir, log) {
+  const fileRaw = readJsonIfExists(path.join(dataDir, 'config.json')) || {};
+
+  const overlay = {};
+  const putString = (key, value, { trim = true } = {}) => {
+    if (typeof value !== 'string') return;
+    if (value.trim() === '') return;
+    overlay[key] = trim ? value.trim() : value;
+  };
+  const putNumber = (key, value) => {
+    if (typeof value === 'number' && Number.isFinite(value)) overlay[key] = value;
+  };
+  const putBool = (key, value) => {
+    if (typeof value === 'boolean') overlay[key] = value;
+  };
+
+  putString('studentId', pluginConfig.studentId);
+  putString('password', pluginConfig.password, { trim: false });
+  putString('apiKey', pluginConfig.apiKey);
+  putString('baseUrl', pluginConfig.baseUrl);
+  putNumber('gatewayPort', pluginConfig.gatewayPort);
+  putNumber('upstreamTimeoutMs', pluginConfig.upstreamTimeoutMs);
+  if (typeof pluginConfig.rpm === 'number') overlay.rateLimit = { rpm: pluginConfig.rpm };
+
+  const tunnel = {};
+  if (typeof pluginConfig.tunnelProxyPort === 'number') tunnel.httpBind = `127.0.0.1:${pluginConfig.tunnelProxyPort}`;
+  if (typeof pluginConfig.tunnelSocksPort === 'number') tunnel.socksBind = `127.0.0.1:${pluginConfig.tunnelSocksPort}`;
+  if (typeof pluginConfig.tunnelEnabled === 'boolean') tunnel.enabled = pluginConfig.tunnelEnabled;
+  if (typeof pluginConfig.tunnelServer === 'string' && pluginConfig.tunnelServer.trim() !== '') {
+    tunnel.server = pluginConfig.tunnelServer.trim();
+  }
+  if (Object.keys(tunnel).length > 0) overlay.tunnel = tunnel;
+
+  if (typeof pluginConfig.sanitizeOutbound === 'boolean') {
+    overlay.sanitize = { outboundEnabled: pluginConfig.sanitizeOutbound };
+  }
+
+  const merged = merge(merge({}, fileRaw), overlay);
+
+  // 交给 loadConfig 时必须落一个文件；放在独立子目录，避免和用户的 config.json 打架。
+  fs.mkdirSync(effectiveDir, { recursive: true });
+  fs.writeFileSync(path.join(effectiveDir, 'config.json'), JSON.stringify(merged, null, 2), 'utf8');
+
+  return loadConfig({
+    packageRoot: PACKAGE_ROOT,
+    dataPath: effectiveDir,
+    logger: (message) => log('debug', `[config] ${message}`),
+  });
+}
+
+/* --------------------------------------------------------- /vpn/* 适配层 */
+
+/** 与独立网关同款：隧道的手动开关与 PAC 规则。 */
+function createVpnAdapter(getTunnel, getConfig) {
+  return {
+    status: () => {
+      const tunnel = getTunnel();
+      return tunnel ? tunnel.status() : { phase: 'no-tunnel' };
+    },
+    start: async () => {
+      const tunnel = getTunnel();
+      if (!tunnel) throw new Error('隧道未初始化');
+      await tunnel.start('manual');
+      return { ok: true };
+    },
+    stop: async () => {
+      const tunnel = getTunnel();
+      if (!tunnel) return { ok: true };
+      await tunnel.stop('manual');
+      return { ok: true };
+    },
+    stopApiTunnel: async () => {
+      const tunnel = getTunnel();
+      if (!tunnel) return { ok: true };
+      await tunnel.stop('api tunnel stop');
+      return { ok: true };
+    },
+    pac: () => {
+      const cfg = getConfig() || {};
+      const domains =
+        cfg.campusClient && Array.isArray(cfg.campusClient.domains) && cfg.campusClient.domains.length > 0
+          ? cfg.campusClient.domains
+          : ['nuaa.edu.cn'];
+      const http = (cfg.tunnel && cfg.tunnel.httpBind) || '127.0.0.1:11081';
+      const socks = (cfg.tunnel && cfg.tunnel.socksBind) || '127.0.0.1:11080';
+      const rules = domains
+        .map(
+          (d) =>
+            `  if (dnsDomainIs(host, ".${d}") || host === "${d}") return "PROXY ${http}; SOCKS5 ${socks}; DIRECT";`,
+        )
+        .join('\n');
+      return [
+        'function FindProxyForURL(url, host) {',
+        '  if (isPlainHostName(host) || host === "localhost" || host === "127.0.0.1") return "DIRECT";',
+        rules,
+        '  return "DIRECT";',
+        '}',
+      ].join('\n');
+    },
+  };
+}
+
+/* --------------------------------------------------------------- 插件入口 */
+
+export function apply(ctx, config = {}) {
+  if (config.enabled === false) return;
+
+  const dataDir = resolveDataDir();
+  const effectiveDir = path.join(dataDir, '.effective');
+  const secrets = [config.password, config.apiKey, config.studentId];
+  const log = createLogger(dataDir, config.logLevel, secrets);
+
+  const configuredPort =
+    typeof config.gatewayPort === 'number' && Number.isFinite(config.gatewayPort)
+      ? Math.round(config.gatewayPort)
+      : DEFAULT_GATEWAY_PORT;
+  // adapter 每次请求都读 this.baseUrl，所以可以先给一个占位，listen 之后再改成真实端口。
+  const adapter = createZhixiaohangAdapter({
+    baseUrl: `http://127.0.0.1:${configuredPort}`,
+    apiKey: 'local',
+    timeoutMs:
+      typeof config.upstreamTimeoutMs === 'number' && Number.isFinite(config.upstreamTimeoutMs)
+        ? config.upstreamTimeoutMs
+        : DEFAULTS.upstreamTimeoutMs,
+  });
+
+  const state = { config: null, tunnel: null, gateway: null, port: null };
+
+  const start = async () => {
+    log('info', `启动进程内网关：packageRoot=${PACKAGE_ROOT} dataDir=${dataDir}`);
+    state.config = buildEffectiveConfig(config, dataDir, effectiveDir, log);
+
+    for (const warning of state.config.warnings || []) log('info', `[config] ${warning}`);
+
+    state.tunnel = new TunnelManager({
+      packageRoot: PACKAGE_ROOT,
+      dataPath: dataDir,
+      getConfig: () => state.config,
+      log: (message) => log('debug', `[tunnel] ${message}`),
+      onPidChange: () => {},
+    });
+
+    state.gateway = createGateway({
+      getConfig: () => state.config,
+      log: (message) => log('debug', `[gateway] ${message}`),
+      tunnel: state.tunnel,
+      vpn: createVpnAdapter(() => state.tunnel, () => state.config),
+      dataPath: dataDir,
+    });
+
+    const candidates = Array.from({ length: PORT_CANDIDATE_COUNT }, (_, i) => configuredPort + i);
+    state.port = await state.gateway.listen(candidates);
+    adapter.baseUrl = `http://127.0.0.1:${state.port}`;
+
+    if (state.port !== configuredPort) {
+      log('info', `端口 ${configuredPort} 被占用，实际监听 ${state.port}`);
+    }
+    log(
+      'info',
+      `网关就绪：${adapter.baseUrl}/v1 ｜ 上游 ${state.config.baseUrl} ｜ ` +
+        `限速 ${state.config.rateLimit.rpm} RPM ｜ 隧道 ${state.config.tunnel.enabled ? '开' : '关'} ｜ ` +
+        `凭据：API Key ${state.config.apiKey ? '已配置' : '缺失'}、学号 ${state.config.studentId ? '已配置' : '缺失'}`,
+    );
+    return state.port;
+  };
+
+  const stop = async () => {
+    if (state.tunnel) {
+      // 先停隧道：zju-connect 是子进程，不主动收会留在后台。
+      try {
+        await state.tunnel.stop('plugin-unload');
+      } catch (error) {
+        log('debug', `停隧道失败：${error && error.message ? error.message : error}`);
+      }
+    }
+    if (state.gateway) {
+      try {
+        state.gateway.close();
+      } catch (error) {
+        log('debug', `关网关失败：${error && error.message ? error.message : error}`);
+      }
+    }
+    state.tunnel = null;
+    state.gateway = null;
+    state.port = null;
+    log('info', '进程内网关已停止');
+  };
+
+  /** 首次启动的 promise；模型发现要等端口确定后再查。 */
+  const ready = start().catch((error) => {
+    log('error', `网关启动失败：${error && error.message ? error.message : error}`);
+    return null;
+  });
+
+  // 1) provider 适配器
+  ctx.effect(() => ctx.llm.registerAdapter([PROVIDER_ID], adapter), 'zhixiaohang: native adapter');
+
+  // 2) 设置页的 provider 目录
+  const settingsNs = ctx.fiber?.entry?.options?.id || name;
+  ctx.effect(
+    () =>
+      ctx.llm.registerConfigurableProviders([
+        {
+          provider: PROVIDER_ID,
+          displayName: '智小航 · 南航',
+          settingsNs,
+          settingsPath: [],
+          declared: false,
+        },
+      ]),
+    'zhixiaohang: provider directory',
+  );
+
+  // 3) 模型发现：网关没起时不抛错，否则会连带宿主设置页报错。
+  ctx.effect(
+    () =>
+      ctx.llm.registerModelDiscovery(settingsNs, async () => {
+        await ready;
+        if (!state.gateway) return [];
+        try {
+          return await adapter.listModels();
+        } catch (error) {
+          log('info', `模型列表获取失败：${error && error.message ? error.message : error}`);
+          return [];
+        }
+      }),
+    'zhixiaohang: model discovery',
+  );
+
+  // 4) 生命周期：插件卸载 / 热重载时停隧道并关网关。
+  ctx.effect(() => () => {
+    void stop();
+  }, 'zhixiaohang: self-hosted gateway');
+}
