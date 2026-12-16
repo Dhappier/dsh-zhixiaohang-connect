@@ -19,11 +19,12 @@
 | 校外访问不到 | 直连优先选路；连不通才拉起 EasyConnect 隧道（`zju-connect`），并做端口级自愈 |
 | 出站内容里的敏感串 | 出站关键字归一化 + 提示信息脱敏 |
 | 单个 Key 额度用尽 | 多后端 API Key 优先级列表：上游明确报额度/余额用尽时自动切到下一个启用的 Key |
+| 多个号「谁还有额度、几点重置」 | 实时额度快照（上游 `GET /v1/me`）+ 每 Key 独立 28 RPM：按周期额度选号，拥挤时在同层分流（v0.10.0 起可在设置页开关） |
 | 模型上下文窗口/输出上限不明 | 从上游 `GET /v1/models` 自动发现能力，而不是写死常数 |
 | 模型元数据把限速配额吃光 | 模型列表带 TTL 缓存 + 单飞 + 上游超时回退旧列表，宿主再怎么问也只占一次配额 |
 | 上游报一堆模型、你只用几个 | `models` 白名单：只暴露你列的 id，并按你给的顺序显示（留空 = 上游全部） |
 
-这些行为全部来自 `vendor/gateway/`，取自上游 [sedirk/zxh-guard](https://github.com/sedirk/zxh-guard) 的**网关层 v1.7.0**，与 PI-Desktop 版插件同一份实现。
+这些行为全部来自 `vendor/gateway/`，取自上游 [sedirk/zxh-guard](https://github.com/sedirk/zxh-guard) 的**网关层 v1.9.2**，与 PI-Desktop 版插件同一份实现。
 
 ## 安装
 
@@ -41,6 +42,55 @@ dsh plugin --profile desktop add "file:D:/path/to/dsh-zhixiaohang-connect"
 
 装完重启 DSH，在插件设置里填下面三项即可。
 
+### 改代码后怎么生效
+
+`file:` 安装是**拷贝**进 profile 的，所以改完源码还要同步一次，然后重启 DSH。仓库自带两步脚本：
+
+```powershell
+cd D:\工作文件夹\dsh-zhixiaohang-connect
+node scripts/check.mjs          # ① 静态闸门：清单 JSON、编码、语法
+node scripts/sync.mjs           # ② 全绿才同步，逐文件 sha256 复核
+# ③ 重启 DSH
+node scripts/check.mjs --installed   # ④ 复核「源码 ↔ 安装目录」逐字节一致
+```
+
+`sync.mjs` 会用 `DSH_PROFILE_DIR` 找到安装目录；也可以 `--to <目录>` 指定、`--dry-run` 只看要改什么。
+只想手工拷贝也行，但**别用 PowerShell 的 `-replace` + `Set-Content` 重写**任何源文件 —— UTF-8 中文和 JSON 引号会被它改坏（详见「稳定性与自检」里的那次事故）。
+
+只改前端（`client.js`）也要重启：Web 侧模块在 DSH 启动时一次性装载。不重启只会看到旧页面，改动“没生效”多半是这一步。
+
+## 稳定性与自检（一劳永逸的那部分）
+
+这类插件的失败模式很不友好：**代码写错一点，宿主会在装载阶段就放弃整个包**，于是左侧栏那一页、设置里的「智小航」页、网关端口一起消失，看日志只说「插件加载失败」。所以仓库把「改完不出事」做成常设防线，而不是每次手敲命令。
+
+### 三道防线
+
+| 防线 | 位置 | 它挡住什么 |
+| --- | --- | --- |
+| 静态闸门 | `node scripts/check.mjs`（`npm run check`） | `package.json` 非法 JSON / 缺 `main`、`exports`、`dsh.bundle.patch`；文件带 BOM；UTF-8 中文被写成 GBK 乱码；JS 语法错误；`config.example.json` 坏掉 |
+| 一键同步 | `node scripts/sync.mjs`（`npm run sync`） | 只拷一半的源码（手工 `Copy-Item` 漏文件）；把坏文件拷进安装目录；落地后 `package.json` 解析失败 |
+| 启动诊断 | 插件启动日志 + `/api/status.providerScan` | 「额度条不认识号」这类问题：日志直接写明认号表来源（`pi-ai` / `scan-all` / `patch-file`）、每条 provider 指向哪个端口、每个账号最后绑到哪个 provider |
+
+另外 `node scripts/check.mjs --installed` 会把「源码」和「profile 里那份安装副本」逐文件比 sha256 —— 两边不一致正是「我改了但没生效」的最常见原因。
+
+### 那次事故（为什么这些东西存在）
+
+起因是批量改版本号时用了 `(Get-Content -Raw) -replace ... | Set-Content -Encoding utf8`：`package.json` 里的中文被写成乱码、还吃掉一个引号，文件成了非法 JSON。宿主解析这个包直接失败，**插件整页消失**（不是操作顺序、不是 profile 问题）。修好清单后一切自己回来了。
+
+由此定下的纪律：**改源码只用编辑工具（write / edit），不要用 shell 管道重写文件**；改完先跑闸门，再同步，再重启。
+
+### 出事后怎么恢复（30 秒流程）
+
+```powershell
+cd D:\工作文件夹\dsh-zhixiaohang-connect
+node scripts/check.mjs                        # 找出到底是哪个文件坏了
+node scripts/sync.mjs                          # 闸门全绿后再抄进 profile
+# 重启 DSH；若只是额度条/认号不显示，先看启动日志里的「认号表」那一行
+node scripts/check.mjs --installed             # 复核两边一致
+```
+
+`check.mjs` 的乱码特征检查会误伤「正当使用某些生僻字」的文档，把路径写进 `scripts/mojibake-allow.txt` 即可对该文件放行（BOM 与 JSON 合法性不豁免）。
+
 ## 配置
 
 ### 设置页（推荐）
@@ -55,6 +105,12 @@ DSH 的插件设置页会按插件声明的 schema 生成表单：
 | `baseUrl` | `https://token.nuaa.edu.cn/v1` | 上游根地址 |
 | `gatewayPort` | `41930` | 进程内网关端口；被占用时自动顺延 4 次，实际端口写进日志 |
 | `rpm` | `28` | 每分钟上游请求上限 |
+| `quotaEnabled` | `true` | 按实时额度（上游 `/v1/me`）选号；关掉退回纯无状态的优先级轮询 |
+| `quotaStrategy` | `daily_first` | `daily_first` = 先看每日周期额度；`priority` = 只看临时、永久额度 |
+| `quotaAutoPriorityByReset` | `false` | 按各号额度重置时间的先后自动编排选号顺序（不动你手填的顺序） |
+| `quotaOverflowOnRpm` | `false` | 某个号的 28 RPM 窗口挤满时，在同一优先级层级里分流到还有额度的号 |
+| `quotaCacheMs` | `60000` | 额度快照缓存时长（毫秒）：越短越准，每次刷新占一次上游请求 |
+| `quotaAutoRefresh` | `true` | 后台按重置时间自动刷新额度（只在同一个网关挂多把 Key 时才会真的触发） |
 | `upstreamTimeoutMs` | `600000` | 单次上游超时（毫秒） |
 | `tunnelEnabled` | `true` | 校外时自动拉校园网隧道 |
 | `tunnelServer` | `v.nuaa.edu.cn` | VPN 服务器 |
@@ -66,8 +122,30 @@ DSH 的插件设置页会按插件声明的 schema 生成表单：
 | `models` | `[]` | 只暴露这些模型 id（留空 = 上游报什么显示什么）。上游实测报 19 个 |
 | `exposeProvider` | `true` | 是否在模型列表里注册「智小航」这组 provider。设 `false` = 只跑网关，供你自己配的 provider 条目指向本机端口 |
 | `accounts` | `[]` | 多账号：每号一个独立网关（独立端口、独立 28 RPM 窗口、独立 Key）。留空 = 用上面的单账号 |
+| `panelEnabled` | `true` | 是否起本地账号面板（设置左栏的「智小航」页靠它取数，也可直接用浏览器打开） |
+| `panelPort` | `41939` | 面板端口；被占用时自动顺延 |
 
 `studentId` / `password` / `apiKey` 带 `role('secret')`，设置页按密钥字段渲染。
+
+## 账号与额度面板
+
+DSH 里打开 **设置 → 智小航**（左栏，和「WorkBuddy」「豆包」「插件市场」并排）就是一整页可编辑的账号管理：
+
+- **账号**：增删账号、改昵称、换 API Key（Key 打码显示，改的时候才填）、改网关端口、单独启用/停用。剩最后一个账号时删除按钮禁用，不会把网关删空
+- **提供商 id**：每个账号可以填一个 `providerId`（如 `zxh` / `cxy-zxh`），指向「设置 → 模型」里的那条 provider。对话框下沿的额度条靠它判断「现在用的是谁的号」；留空 = 这个号不显示额度条
+- **模型**：勾选这个 provider 要暴露哪些模型 id（留空 = 上游报什么显示什么），也能手填上游新出的 id
+- **保存**：一次 POST 提交，后端校验（端口 1024–65535 且不重复、每个号必须有 Key、空列表拒绝）后只重启改动过的账号 —— 只改昵称不会断连
+- 每张账号卡片：在线状态、网关端口、当前 28 RPM 窗口已用/排队、累计请求与 429 重试、当前选路（直连/隧道）、隧道状态
+- 额度：今日周期额度（已用 / 上限 + 进度条）、周期剩余、下次重置倒计时、永久额度（赠送 / 已用 / 余额）、可用合计（额度 + 永久）
+- 读不到额度的账号会单独标红并给出原因（例如上游 401 / 网络不通），不影响其它账号
+
+同一份数据也由插件内置的面板服务提供，浏览器直接打开即可（`panelPort` 被占用时会顺延，以启动日志里的地址为准；宿主没有同源路由时设置页会自动退回这个地址）：
+
+```
+http://127.0.0.1:41939/
+```
+
+面板只转发各账号网关的 `/health` 与 `/v1/me`，API Key 始终留在网关进程里；`/v1/me` 结果缓存 60 秒（每次查询会占该账号 28 RPM 窗口里的一个名额，所以不宜刷太快）。写接口只接受同源或本机请求，外站 Origin 一律 403。
 
 ### 只跑网关（不注册 provider）
 
@@ -85,7 +163,7 @@ http://127.0.0.1:41930/v1
 
 上游的限速**按 Key 计**，而网关**不采信请求头里的 `Authorization`** —— 它一律用自己配置里的那把 Key。所以在 PI 那套做法下（多条 provider 条目指向同一个网关、各自带不同的 Key），**实际只有一个号在工作，别的号在空转**（实测过：两条 provider 带的 Key 不同，但网关只发自己配置的那把，另一把从未被使用）。
 
-要让两个号都真的用上，就得**一个号一个网关**：
+要让两个号都真的用上，就得**一个号一个网关** —— 现在直接在 **设置 → 智小航** 里点「添加账号」、填昵称和别人的 Key 就行，不用手改 YAML（等价于下面这段配置）：
 
 ```yaml
 - id: dsh-zhixiaohang-connect
@@ -113,6 +191,29 @@ cxy-zxh:   baseURL: http://127.0.0.1:41931/v1
 - 启动日志会逐个写明：`账号「我自己」就绪 → http://127.0.0.1:41930/v1 ｜ 独立限速 28 RPM`。
 - `/health` 的 `apiPool`（`total` / `lastUsed.label`）能看出每个网关用的是哪个号。
 - `accounts` 留空则退回单账号（顶层 `apiKey` + `gatewayPort`），旧行为不变。
+
+### 对话框里的额度条（用谁的号，显示谁的额度）
+
+对话框下沿会多一条细额度条，只在**当前模型确实走南航的号**时出现：
+
+```
+● 我自己  ▓▓▓▓▓▓░░░░  12.50 / 20  剩 13.00  3/28 RPM  23:59 重置
+```
+
+- 归属默认**自动判定**：`设置 → 模型` 里哪条 provider 的 `baseURL` 指着本机回环端口（比如 `http://127.0.0.1:41930/v1`），当前模型走那条 provider 时，就用跑在 41930 的那个号 —— 你的号在 41930、室友的在 41931，切模型就自动换人，不用手填任何东西
+- 想固定归属也可以手填账号上的「提供商 id」，手填优先于端口推断；「智小航」面板会把自动认出来的那条显示在输入框的占位文字里（例如 `自动识别：zxh`）
+- **指向公网上游的 provider（DeepSeek 官方、Codex、豆包、WorkBuddy…）一律不渲染这条**，不会把南航的额度串到别的模型上
+- 号换成室友的、端口改了、Key 换了，额度条自动跟着新网关走（每 10 秒刷新一次，和你切模型时立即更新）
+- 额度查询本身会占用被查账号 28 RPM 窗口里的一个名额，面板按端口缓存 60 秒，不会刷爆
+
+**新加模型到底该在哪加？** 两件事，别混：
+
+| 想做的事 | 在哪做 |
+| --- | --- |
+| 让 DSH 多出一条「提供商」（名字、baseURL、Key、选模型下拉里那一组） | **设置 → 模型 → 添加模型提供商** |
+| 管南航的号（谁的 Key、几个号、每个号暴露哪些模型 id、本机端口） | **设置 → 智小航** |
+
+也就是说：新增一个**号**（比如室友的 Key）在「智小航」里加；新增一个**非南航的提供商**（比如另一家 API）在「设置 → 模型」里加。南航的号加完记得确认它的「本机端口」和 provider 的 `baseURL` 端口一致 —— 端口对上，额度条自己就挂上了，不用回填 id。
 
 ### 数据目录
 
@@ -188,7 +289,7 @@ $ dsh --profile headless "只回复两个字：你好"
 
 ### 离线端到端测试
 
-Node.js v24.21.0，真实上游、真实凭据，**46/46 通过**（网关层 v1.7.0）：
+Node.js v24.21.0，真实上游、真实凭据，**46/46 通过**（当时网关层 v1.7.0；升到 v1.9.2 后的重跑结果见下面的 v0.10.0）：
 
 ```
 PASS  模块导出 name/inject/Config/apply
@@ -288,7 +389,100 @@ glm-5.3 / kimi-k3 / step-5 / … 各发 1 token     → 全部 HTTP 200 可用
 
 其中 `normalizeModelInfo` / `resolveCallWithInfo` 的断言是照 DSH 运行时的实现逐条复刻的，用来防止上面两个缺陷回归。
 
-宿主接口按 DeepSeek Harness `0.2.2-rc.5` 核对，参照已发布的 `dsh-doubao-dock`。声明的 `@deepseek-ai/dsh-llm` peer 范围见 `package.json`，不等于已验证全部历史版本。
+### 修复记录：额度条一直不显示（v0.9.1 → v0.9.3）
+
+**症状**：v0.9.0 装好后对话框下沿没有任何额度条，切到智小航的模型也不出现。
+
+**原因**：v0.9.0 只按账号上**手填的** `providerId` 认号。真实环境里这两个号从来没填过 —— 用户的 `cordis.patch.yml` 里 `zxh` / `cxy-zxh` 两条 provider 分别指着 `http://127.0.0.1:41930/v1` 和 `:41931/v1`，账号上的 `providerId` 却是空串，于是「当前 provider 对不上任何号」→ 永远 `null` → 永远不渲染。
+
+**修法**：认号有两级 —— 手填的 `providerId` 优先；没填就按「provider 的 `baseURL` 端口 == 账号的 `gatewayPort`」自动判定：
+
+```
+loader.entries() → name 匹配 dsh-llm-pi-ai 的那条 → fiber.effectiveConfig.providers
+                 → 取 baseURL 的端口（只认 127.0.0.1 / localhost / ::1）
+                 → { zxh: { port: 41930 }, 'cxy-zxh': { port: 41931 } }
+```
+
+`/api/status` 多带一份 `providers` 表，面板的配置里每个账号多出 `savedProviderId` / `detectedProviderId`，额度条用它按当前 provider 找号。读 loader 条目的方式照抄 `@deepseek-ai/dsh-web-deepseek-api` 的 `routeConfig()`（`ctx.get('llm')` + `ctx.get('loader')`，读 `fiber.effectiveConfig`），不是自己猜的结构。
+
+顺带修了两处：自动识别出来的值**不写回** `accounts.json`（端口改了它自己会变，写死反而会错），以及 dock 注册补上 `inject: (sessionId) => …` 显式声明要 `sessionId`。
+
+**v0.9.2 补修（真实运行时仍然空表）**：重启 DSH 后直接问运行中的插件，`/api/status` 里 `providers` 还是 `{}` —— 说明真实运行时读 loader 比文档里的写法更挑：
+
+- 条目的 `id` 会被宿主前缀化（`plugin_manager` 里看到的就是 `include:llm-pi-ai`），只按包名筛会一个都筛不到；
+- 严格取服务（`ctx.get('loader')`）在隔离作用域下会抛 `cannot get property "loader" without inject`，而原来的代码把异常吞掉变成了空表。
+
+所以 v0.9.2 改成：**逐个姿势取 loader**（`ctx.get` → `ctx.reflect.get(name, false)` → `ctx.root.reflect.get(name, false)` → `ctx.loader` 属性）；**同时按 `id` 与 `name` 匹配 pi-ai**；**一个都匹配不到时退回全树扫描**（判据只剩「baseURL 是本机回环」，最终是否绑定某个号仍然要求端口相等，所以不会串号）；每步结果都写进 `/api/status` 的 `providerScan`：
+
+```
+curl http://127.0.0.1:<web端口>/plugins/dsh-zhixiaohang-connect/api/status
+→ providerScan: { loaderAccess, loaderNotes, entries, mode, matched, providersSeen, routes }
+```
+
+**验证**：离线测试 23 条全过（v0.9.2 新增 1 条覆盖 id 前缀、宽松反射取法、全树扫描与诊断）。真实运行时要重启 DSH 才会加载新插件代码。
+
+**v0.9.3 兜底（loader 彻底取不到也能用）**：不管上面哪种取法，只要运行时那条 `loader` 服务仍然拿不到，`providers` 就还是空表。v0.9.3 加最后一道兜底：直接读 profile 的 `cordis.patch.yml`（宿主写配置的地方，用户在「设置 → 模型」里改 baseURL 也落在这里），解析 `llm-pi-ai` 块里的 `providers:` 表 —— 认块式（`zxh:` 换行写字段）和流式（`zxh: { baseURL: ... }`）两种写法，只收回环 `baseURL`，跳过 provider 里的 `models:` 列表（那些也是 `- id:` 行），并取 `displayName`。取数顺序：loader 的 pi-ai 条目 → loader 全树扫描 → patch 文件；`/api/status` 的 `providerScan.mode` 会写成 `pi-ai` / `scan-all` / `patch-file`，一眼看出这次是走哪条路。
+
+用真实 profile 的 `cordis.patch.yml` 验过：解析出 `zxh → 41930（阿乐智小航）`、`cxy-zxh → 41931（陈新言智小航）`。
+
+**验证**：离线测试 23 条全过（v0.9.3 新增 1 条用真实文件形状的夹具覆盖块式、流式、models 列表干扰与 `findProviderRoutes` 兜底）。
+
+### 常设防线（v0.9.4）
+
+**症状**：插件「整页消失」—— 左侧栏那一页、设置里的「智小航」页、网关端口全都没了，日志只说装载失败。
+
+**原因**：改版本号时用 PowerShell 管道重写了 `package.json`，中文变成乱码、还吃掉一个引号 → 非法 JSON → **宿主连包都解析不了**，自然什么都加载不出来。这不是配置问题，也不是操作顺序问题。
+
+**v0.9.4 做的事**（把「一次修好」升级成「以后不会再犯」）：
+
+- `scripts/check.mjs`：静态闸门。清单必须 `JSON.parse` 通过且 `main` / `exports` / `files` / `dsh.bundle.patch` 指向的文件都在；文本文件不得带 BOM、不得命中 GBK 乱码特征字（特征写成 `\u` 转义，必要时用 `scripts/mojibake-allow.txt` 放行）；所有 JS 过 `node --check`；`config.example.json` 必须可解析；`cordis.patch.yml` 必须有本插件条目。`--installed` 时再逐文件比对源码与安装副本的 sha256。
+- `scripts/sync.mjs`：闸门全绿才同步，复制完逐文件 sha256 复核、并确认落地的 `package.json` 仍可解析；`npm run check` / `npm run sync` / `npm run check:installed` / `npm run verify` 四个入口。
+- 启动诊断：启动日志新增一行「认号表（来源 …）」，写明每条回环 provider 指向哪个端口、每个账号最后绑到哪个 provider、哪些账号还没挂上，并提示补一条 `baseURL: http://127.0.0.1:<端口>/v1` 的提供商即可自动认号。认号表读不出来时只记一条 error，**不影响网关**。
+- fail-soft：读宿主活对象（`fiber.effectiveConfig` 这类 getter / 隔离代理）任何一步抛错都只跳过那一条，最多在 `providerScan.rowErrors` 里留痕；profile 配置解析失败也只当作「没有兜底数据」，不让面板接口 500。
+- 前端也不静默：额度条每次只有一处依赖宿主内部服务（`ctx.modelDirectories`）。整台宿主都没有这个服务时，浏览器控制台会**只打一次** `[智小航] 宿主没有 modelDirectories 服务：额度条无法判断当前 provider，先隐藏（可能是 DSH 内部接口变了）`；单个会话取不到（子 agent 没有模型选择器）仍按正常情况静默隐藏。
+- 纪律写进文档：改源码只用编辑工具，别用 shell 管道重写文件（详见上面「稳定性与自检」）。
+
+**验证**：`node scripts/check.mjs` 全绿（清单 1、入口 3、编码 24 个文本文件、语法 16 个 JS、数据文件 3 项）、`node scripts/check.mjs --installed` 逐文件一致；离线测试 25 条全过（v0.9.4 新增 2 条：宿主条目 getter 抛错时只跳过该条并留痕、profile 配置不成形时只当「没有兜底数据」）。
+
+### 修复记录：DSH 0.3.0-rc.1 升级后整插件被跳过（v0.9.5）
+
+**症状**：DSH 自动升级到 `0.3.0-rc.1` 并重启后，插件「整层消失」——41930/41931/41939 三个端口都没监听，界面报
+
+```
+503 "acp-proxy failure: connect-refused 127.0.0.1:41931 (circuit open, next probe +58s)"
+```
+
+而且 `gateway.log` 在重启后**一行启动日志都没有**，`%APPDATA%\dsh-zhixiaohang-connect\` 里的账号、配置都还在。
+
+**原因**：`@deepseek-ai/dsh-app-boot` 的 `loadProfileDirectory()` 在组合 profile 前会对每个 bundle 调 `evaluatePluginCompatibility(manifest)`：
+
+```js
+const issue = evaluatePluginCompatibility(bundleManifest, exemptions);
+if (issue !== void 0 && !issue.exempted) throw new Error(pluginCompatibilityWarning(issue));
+// throw 被 catch 成 skippedBundles.push(...) → 该 bundle 的 patch 层整体不应用
+```
+
+判定规则（同文件注释）：**自带 `engines.dsh` 时只看它、忽略 peers；否则每个 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*` peer 都必须匹配**。我们原来只有 `peerDependencies: {"@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0"}`，`0.3.0-rc.1` 落在区间外 → bundle 被跳过 → `cordis.patch.yml` 里那条 `- id: dsh-zhixiaohang-connect` 找不到目标、变成空操作，于是不加载、不打日志、不监听端口。
+
+**踩坑细节**：`semver` 默认把预发布版排除在区间外，`<0.4.0-0` 这种「只放宽上界」的写法**依旧不匹配** `0.3.0-rc.1`（实测 `satisfies('0.3.0-rc.1', '>=0.2.2-rc.5 <0.4.0-0') === false`）。必须让比较器里出现同一个 `major.minor.patch` 的预发布版本号：
+
+```json
+"engines": { "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0" }
+"peerDependencies": { "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0" }
+```
+
+**v0.9.5 做的事**：`engines.dsh` 与 peer 范围同时放宽到覆盖 0.3.0 预发布；同步到 profile 后逐文件 sha256 一致；`satisfies('0.3.0-rc.1', 范围) === true`。
+
+**顺带修的两处环境问题**（不是插件 bug，但会连带出问题）：
+
+- 源码目录被挪到了 `D:\工作文件夹\zxh插件\dsh-zhixiaohang-connect`，profile 的 `package.json` 里 `"file:D:/工作文件夹/dsh-zhixiaohang-connect"` 已失效，已改成新路径——否则下次 `pnpm install` 会解析失败，插件照样装不回来。
+- 插件被跳过时 Desktop **不落盘** stderr，所以看不到 `dsh: skipping profile bundle …` 这行。以后再遇到「整层消失」，判断顺序：端口没监听 → `gateway.log` 无启动行 → 对 `app.asar/package.json` 的 `version` 看 DSH 是不是刚升级过 → 查本文件顶部的 `engines.dsh`。
+
+**以后升级 DSH 的规矩**：DSH 每次跨大版本（`0.3.x` → `0.4.x`）都会拿 `engines.dsh` 卡一次，升级后先 `node scripts/check.mjs --installed` 并重启确认端口在监听；如果又「整层消失」，按上面的顺序查，别先怀疑账号或 Key。
+
+**验证**：静态闸门全绿、离线测试 25 条全过、安装副本 0.9.5 且 `engines.dsh` 对 `0.3.0-rc.1` 匹配为 true；重启 DSH 后 41930/41931 恢复监听、左侧栏与额度条回来。
+
+宿主接口按 DeepSeek Harness `0.3.0-rc.1` 核对（同样兼容 `0.2.2-rc.5`），参照已发布的 `dsh-doubao-dock`。声明的 `@deepseek-ai/dsh-llm` peer 范围见 `package.json`，不等于已验证全部历史版本。
 
 **已知边界**（诚实说明，不夸大）：
 
@@ -302,27 +496,74 @@ glm-5.3 / kimi-k3 / step-5 / … 各发 1 token     → 全部 HTTP 200 可用
 - `vendor/` 与上游源的差异只有**一处**，见下。
 - **装了 modlens（`@liustack/modlens`）时会多出一组「智小航 (modlens vision)」**：它给「纯文本」provider 路由自动生成视觉变体。本插件只声明文本模态，所以会被它接管。不想要那组就写：`- id: modlens` → `config: { visionProvider: false }`（只关变体条目，不影响 modlens 的「粘贴图片直接识别」）。
 
+### 上游网关层升到 v1.9.2（v0.10.0）
+
+**做了什么**：`vendor/gateway/*.js` 从上游 [sedirk/zxh-guard](https://github.com/sedirk/zxh-guard) **v1.7.0** 整体升到 **v1.9.2**，新增 `vendor/gateway/quota.js`。带过来的上游能力：
+
+| 上游版本 | 带过来的东西 |
+| --- | --- |
+| v1.8.0 | 实时额度快照 `GET /v1/me`、**每 Key 独立** 28 RPM 窗口、`quota.strategy`（`daily_first` / `priority`）、`overflowOnRpm` 同层分流、本地 `GET /quota` |
+| v1.9.0 | `quota.autoPriorityByReset`：按各号额度重置时间自动编排选号顺序（不改手填顺序） |
+| v1.9.1 | 隧道热生效不再误杀正在用的隧道；`TunnelManager.stop()` 竞态修复（`taskkill /T /F` 后等 11081 真的释放）；路由探测 singleflight；`/v1/me` 隧道自愈 |
+| v1.9.2 | 撤掉 `deepseek/deepseek-v4.1-flash` 快捷预设；接口协议指引改为建议优先 Chat Completions（本插件本来就只走 `/v1/chat/completions`，无需改动） |
+
+设置页相应新增 6 个开关（见上面 `配置 → 设置页` 表），把上游那套额度策略暴露出来，不用手改 `config.json`。
+
+**为什么不会多打上游**：上游的额度后台刷新只在同一个网关挂**多把** Key（`activeKeys.length > 1`）时才触发；本插件是「一个账号一个网关、一把 Key」，所以默认配置下没有额外请求。额度仍只在面板看额度时按 60 秒缓存查一次 `/v1/me`。
+
+**验证**（2026-12-16，Node v24.21.0，真实上游代码，非 mock）：
+
+- `node scripts/check.mjs`：**7 项全绿**（清单/入口、编码、语法、宿主数据文件），version=0.10.0
+- `node test/control.test.mjs`：**25/25 通过**（含新增的「quota 设置叠到网关配置」用例）
+- 进程内网关冒烟（真实 `createGateway` + v1.9.2 代码）：`/health` 200（2441 字节）、`/quota` 200、`statusSnapshot().plugin === 'dsh-zhixiaohang-connect'`、`apiPool` 带 `autoPriorityByReset` / `overflowOnRpm` / `rpmOverflows`、`rateLimit.perKey` 每号独立 28 RPM、重启装载 0 警告
+- 与上游 v1.9.2 逐字节复核：除 `gateway.js:1402` 的自报名外**全部一致**
+
+**已知取舍**：设置页的 `quota*` 字段是**显式值**（和 `rpm`、`tunnel*` 同一套语义），会覆盖 `config.json` 里的 `quota` 段；想用 `config.json` 精细控制就先别在设置页碰这些项。`quota.strategy` 写错词（不是 `priority`）一律按 `daily_first` 处理。
+
+## 限流与额度：它是什么、不是什么
+
+**它不做的事**（这三件才是「绕过」）：
+
+- 不改上游的配额，也不伪造任何身份头 —— 请求原样以该账号的 Key 发出
+- 不用同一把 Key 多开并发去撞限流，429 只会退避重试，不会硬刷
+- 不把几个号伪装成一个号，也不在你和上游之间偷偷加一层缓存来虚报额度
+
+**它做的事**：把「28 RPM」这条**硬约束**变成**排队**。原来的客户端是一超限就报错，现在是超出的请求在本地排队等窗口滑动，跑满 28 次就等，等到有位置再发。
+
+- 上游的限速**按 Key 计**，所以**一个号一个网关、一条独立的 28 RPM 窗口**：一个号跑满不会挤另一个号
+- 两个号、两条窗口，总量上当然能到约 56 RPM —— 但那是**两个人各自的账号配额**，学校看到的是「每个号都在自己的限额内正常使用」，不是某个号被放大了
+- 同一个号在多个宿主/客户端里同时用，仍然共享那 28 RPM —— 这是排队，不是变多
+
+**「限速窗口」这一栏读法**（`admitted / limit` + `排队中`）：
+
+| 字段 | 意思 |
+| --- | --- |
+| `admitted / limit`（如 `1 / 28 RPM`） | 最近 60 秒滑动窗口里已经放行了几次 / 上游给这个号的上限（默认 28） |
+| `排队中` | 现在正卡在窗口上等位置的请求数；这里长期大于 0 说明你打得比 28 RPM 快，只是被排队消化了 |
+| `累计请求` | 这个网关进程启动以来转发过多少次上游请求 |
+| `429 重试` | 上游仍然回 429 的次数（正常应为 0；不为 0 多是因为窗口边界抖动，网关会冷却后重试） |
+
 ## 与上游网关的差异
 
-为保证可审计，`vendor/gateway/*.js` 逐字节复制自 [sedirk/zxh-guard](https://github.com/sedirk/zxh-guard) **v1.7.0** 的 `lib/`，**唯一**一处改动是 `/health` 里的自报名，避免用户排障时看到别的插件名：
+为保证可审计，`vendor/gateway/*.js` 逐字节复制自 [sedirk/zxh-guard](https://github.com/sedirk/zxh-guard) **v1.9.2** 的 `lib/`，**唯一**一处改动是 `/health` 里的自报名，避免用户排障时看到别的插件名：
 
 ```diff
---- a/gateway.js  (v1.7.0)
+--- a/gateway.js  (v1.9.2)
 +++ b/gateway.js
-@@ -1187,1 +1187,1 @@
+@@ -1402,1 +1402,1 @@
 -      plugin: 'local.zhixiaohang-guard',
 +      plugin: 'dsh-zhixiaohang-connect',
 ```
 
 只带网关的依赖闭包，**不带 PI-Desktop 专用的文件**：
 
-| 带上（9 个） | 不带 | 为什么 |
+| 带上（10 个） | 不带 | 为什么 |
 | --- | --- | --- |
-| `config.js` `gateway.js` `net-isolate.js` `rate-limit.js` `responses-compat.js` `retry.js` `sanitize.js` `transport.js` `tunnel.js` | `engine.js` | PI 入口用的隧道引擎下载/校验，DSH 里由 `bin/install-zju-connect.ps1` 负责 |
+| `config.js` `gateway.js` `net-isolate.js` `quota.js` `rate-limit.js` `responses-compat.js` `retry.js` `sanitize.js` `transport.js` `tunnel.js` | `engine.js` | PI 入口用的隧道引擎下载/校验，DSH 里由 `bin/install-zju-connect.ps1` 负责 |
 | | `config-admin.js` + `renderer/config.html` | PI 配置面板（HTML/后端），DSH 里由插件设置页替代 |
 | | `main.js` / `manifest.json` / `bin/*.ps1` / 托盘脚本 | PI 插件外壳与 Windows 托盘，DSH 不需要 |
 
-`vendor/gateway/package.json` 只用于声明该目录为 CommonJS（根 `package.json` 是 `type: module`），不参与逻辑。全部 9 个文件都只用 Node 内置模块，零第三方运行时依赖。
+`vendor/gateway/package.json` 只用于声明该目录为 CommonJS（根 `package.json` 是 `type: module`），不参与逻辑。全部 10 个文件都只用 Node 内置模块，零第三方运行时依赖。
 
 想自行核验这份差异：
 

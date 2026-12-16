@@ -14,6 +14,7 @@ const transport = require('./transport');
 const { detectSangforInterface, detectTunInterfaces } = require('./net-isolate');
 const { getActiveApiKeys } = require('./config');
 const responsesCompat = require('./responses-compat');
+const { createQuotaManager } = require('./quota');
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
 const STREAM_FLUSH_THRESHOLD = 96 * 1024;
 const RECENT_REQUEST_LIMIT = 20;
@@ -117,6 +118,7 @@ function createGateway(options) {
     responsesFallbacks: 0,
     apiKeyFailovers: 0,
     apiPoolExhausted: 0,
+    rpmOverflows: 0,
     routes: { direct: 0, nic: 0, tunnel: 0 },
     lastProbe: null,
     lastRoute: null,
@@ -171,11 +173,12 @@ function createGateway(options) {
   }
 
   let server = null;
-  let pacer = null;
+  const pacers = new Map();
+  let lifecycleAbort = new AbortController();
   let routeCache = { at: 0, route: null };
+  let routeResolveInflight = null;
+  let tunnelRecoverInflight = null;
   const agentCache = new Map();
-  // 零硬编码模型协议能力表：优先来自 GET /v1/models 的 model_info.inbound，
-  // 未刷新模型列表时由 POST /v1/responses 上游 404/405/501 no_route 自动学习并带 TTL 缓存。
   const modelCompatMap = new Map();
   const bridgedModels = new Map();
   let lastBridge = null;
@@ -260,14 +263,77 @@ function createGateway(options) {
 
   const config = () => getConfig();
 
-  function rateLimit() {
+  function pacerForKey(keyId) {
     const cfg = config().rateLimit;
-    if (!pacer || pacer.rpm() !== cfg.rpm || pacer.windowMs() !== cfg.windowMs) {
-      pacer = createPacer({ rpm: cfg.rpm, windowMs: cfg.windowMs, maxWaiters: cfg.maxWaiters || 512 });
+    const id = keyId || '__default__';
+    let p = pacers.get(id);
+    if (!p || p.rpm() !== cfg.rpm || p.windowMs() !== cfg.windowMs) {
+      p = createPacer({ rpm: cfg.rpm, windowMs: cfg.windowMs, maxWaiters: cfg.maxWaiters || 512 });
+      pacers.set(id, p);
     }
-    return pacer;
+    return p;
   }
 
+  function rateLimit(keyId) {
+    const active = getActiveApiKeys(config());
+    const fallbackId = active[0] ? active[0].id : '__default__';
+    return pacerForKey(keyId || fallbackId);
+  }
+
+  function pacerStateForKey(keyId) {
+    const cfg = config().rateLimit;
+    const p = pacers.get(keyId);
+    if (!p || p.rpm() !== cfg.rpm || p.windowMs() !== cfg.windowMs) {
+      return {
+        rpm: cfg.rpm,
+        windowMs: cfg.windowMs,
+        admitted: 0,
+        waiting: 0,
+        remaining: cfg.rpm,
+        saturated: false,
+        nextSlotInMs: 0,
+      };
+    }
+    return p.snapshot();
+  }
+
+  function aggregateRateLimit(activeKeys) {
+    const cfg = config().rateLimit;
+    const list = Array.isArray(activeKeys) && activeKeys.length > 0 ? activeKeys : [{ id: '__default__' }];
+    let totalAdmitted = 0;
+    let totalWaiting = 0;
+    const perKey = {};
+    for (const entry of list) {
+      const st = pacerStateForKey(entry.id);
+      totalAdmitted += st.admitted;
+      totalWaiting += st.waiting;
+      if (entry.id !== '__default__') perKey[entry.id] = st;
+    }
+    return {
+      rpm: cfg.rpm,
+      windowMs: cfg.windowMs,
+      admitted: totalAdmitted,
+      waiting: totalWaiting,
+      totalCapacityRpm: cfg.rpm * list.length,
+      perKey,
+    };
+  }
+
+  const quotaManager = createQuotaManager({
+    getConfig: config,
+    resolveRoute: (opts) => resolveRoute(opts),
+    log,
+    now: options.now,
+    fetchQuota: options.fetchQuota,
+    getSignal: () => lifecycleAbort.signal,
+  });
+
+  function quotaSnapshot() {
+    return quotaManager.snapshot({
+      getPacerState: pacerStateForKey,
+      lastApiKeyUsed,
+    });
+  }
   /** 直连 Agent：官方 EasyConnect 虚拟网卡存在时绑定它的 IP（模块 3）。 */
   function directAgent(localAddress) {
     const key = `direct:${localAddress || '-'}`;
@@ -333,10 +399,76 @@ function createGateway(options) {
    *    直连不可用再自动走专属 VPN 隧道通道；结论缓存 probe.cacheMs，避免每个请求都探测一次。
    *  - directFirst=false：跳过直连测试，直接走专属 VPN 隧道通道（仅隧道启动失败时兜底直连）。
    */
-  async function resolveRoute({ forceTunnel = false } = {}) {
+  async function recoverTunnelRoute(reason = 'recover') {
+    if (tunnelRecoverInflight) return tunnelRecoverInflight;
+    tunnelRecoverInflight = (async () => {
+      const cfg = config();
+      evictTunnelAgent();
+      routeCache = { at: 0, route: null };
+      if (tunnel && typeof tunnel.invalidate === 'function') {
+        tunnel.invalidate(reason);
+      }
+      if (cfg.tunnel.directFirst !== false) {
+        const nic = currentNic();
+        const quickProbe = await transport.probeEndpoint({
+          baseUrl: cfg.baseUrl,
+          apiKey: primaryProbeApiKey(cfg),
+          timeoutMs: Math.min(2_500, cfg.probe.timeoutMs),
+          agent: directAgent(nic ? nic.address : null),
+        });
+        const quickOffCampus = sanitize.looksOffCampus(quickProbe.sample || '', cfg.sanitize);
+        if ((quickProbe.ok || quickProbe.serverError) && !quickOffCampus) {
+          const fallback = directRoute(nic);
+          routeCache = { at: Date.now(), route: fallback };
+          stats.routes[fallback.kind] += 1;
+          stats.lastRoute = `${fallback.kind}(recovered)`;
+          log(`tunnel recover (${reason}) — direct route reachable (${quickProbe.status}), falling back to ${fallback.kind}`);
+          return fallback;
+        }
+      }
+      const bind = transport.parseBind(cfg.tunnel.httpBind, '127.0.0.1');
+      const portAlive = bind.port > 0
+        ? await transport.waitForPort(bind.host, bind.port, { timeoutMs: 500, intervalMs: 120 })
+        : false;
+      if (!portAlive && tunnel && typeof tunnel.ensureReady === 'function') {
+        if (typeof tunnel.stop === 'function') {
+          try { await tunnel.stop(`${reason}-dead-port`); } catch { /* ignore */ }
+        }
+        const restarted = await tunnel.ensureReady(`${reason}-reconnect`);
+        if (restarted) {
+          const route = tunnelRoute();
+          routeCache = { at: Date.now(), route };
+          stats.tunnelRecoveries += 1;
+          stats.routes.tunnel += 1;
+          stats.lastRoute = 'tunnel(recovered)';
+          log(`tunnel recover (${reason}) — restarted private tunnel`);
+          return route;
+        }
+      } else if (portAlive && tunnel && typeof tunnel.ensureReady === 'function') {
+        const verified = await tunnel.ensureReady(`${reason}-verify`);
+        if (verified) {
+          const route = tunnelRoute();
+          routeCache = { at: Date.now(), route };
+          stats.tunnelRecoveries += 1;
+          stats.routes.tunnel += 1;
+          stats.lastRoute = 'tunnel(recovered)';
+          return route;
+        }
+      }
+      return null;
+    })().finally(() => { tunnelRecoverInflight = null; });
+    return tunnelRecoverInflight;
+  }
+
+  async function resolveRoute({ forceTunnel = false, recoverTunnel = false } = {}) {
     const cfg = config();
     const nic = currentNic();
     const directFirst = cfg.tunnel.directFirst !== false;
+
+    if (recoverTunnel && cfg.tunnel.enabled) {
+      const recovered = await recoverTunnelRoute('route-recover');
+      if (recovered) return recovered;
+    }
 
     if (forceTunnel) {
       const ok = await tunnel.ensureReady('forced by request');
@@ -351,14 +483,6 @@ function createGateway(options) {
     }
 
     if (!directFirst && cfg.tunnel.enabled) {
-      if (tunnel.ready()) {
-        tunnel.touch();
-        const route = tunnelRoute();
-        routeCache = { at: Date.now(), route };
-        stats.routes.tunnel += 1;
-        stats.lastRoute = 'tunnel';
-        return route;
-      }
       const ok = await tunnel.ensureReady('rule:tunnel-only');
       if (ok) {
         const route = tunnelRoute();
@@ -379,67 +503,77 @@ function createGateway(options) {
         return cached.kind === 'nic' ? directRoute(nic) : cached;
       }
       if (tunnel.ready()) {
-        tunnel.touch();
-        stats.routes.tunnel += 1;
-        stats.lastRoute = 'tunnel';
-        return cached;
+        const healthy = (!tunnel.external || typeof tunnel.ensureReady !== 'function')
+          ? (tunnel.touch(), true)
+          : await tunnel.ensureReady('cached-tunnel-check');
+        if (healthy) {
+          stats.routes.tunnel += 1;
+          stats.lastRoute = 'tunnel';
+          return cached;
+        }
       }
     }
 
-    const probe = await transport.probeEndpoint({
-      baseUrl: cfg.baseUrl,
-      apiKey: primaryProbeApiKey(cfg),
-      timeoutMs: cfg.probe.timeoutMs,
-      agent: directAgent(nic ? nic.address : null),
-    });
-    const probeOffCampus = sanitize.looksOffCampus(probe.sample || '', cfg.sanitize);
-    const directUsable = Boolean(probe.ok && !probeOffCampus);
-    stats.lastProbe = {
-      ...probe,
-      directUsable,
-      offCampus: probeOffCampus,
-      at: new Date().toISOString(),
-      localAddress: nic ? nic.address : null,
-    };
+    if (routeResolveInflight) return routeResolveInflight;
+    routeResolveInflight = (async () => {
+      const curCfg = config();
+      const curNic = currentNic();
+      const probe = await transport.probeEndpoint({
+        baseUrl: curCfg.baseUrl,
+        apiKey: primaryProbeApiKey(curCfg),
+        timeoutMs: curCfg.probe.timeoutMs,
+        agent: directAgent(curNic ? curNic.address : null),
+      });
+      const probeOffCampus = sanitize.looksOffCampus(probe.sample || '', curCfg.sanitize);
+      const directUsable = Boolean(probe.ok && !probeOffCampus);
+      stats.lastProbe = {
+        ...probe,
+        directUsable,
+        offCampus: probeOffCampus,
+        at: new Date().toISOString(),
+        localAddress: curNic ? curNic.address : null,
+      };
 
-    if (directUsable) {
-      const route = directRoute(nic);
-      routeCache = { at: Date.now(), route };
-      stats.routes[route.kind] += 1;
-      stats.lastRoute = route.kind;
-      log(`probe: direct usable via ${route.kind}${route.localAddress ? ` (${route.localAddress})` : ''} — status ${probe.status}`);
-      return route;
-    }
-
-    // 上游返回非校园认证页的 HTTP 5xx（如 Nginx 502/504）：说明校内网关已直连可达，
-    // 切勿误判为“不在校园网”去拉起 zju-connect，否则会导致隧道与直连反复横跳。
-    if (probe.serverError && !probeOffCampus) {
-      const route = directRoute(nic);
-      const shortShift = Math.max(0, (cfg.probe.cacheMs || 0) - 5_000);
-      routeCache = { at: Date.now() - shortShift, route };
-      stats.routes[route.kind] += 1;
-      stats.lastRoute = `${route.kind}(upstream-${probe.status})`;
-      log(`probe: upstream HTTP ${probe.status} via ${route.kind} — server reachable, skipping tunnel start`);
-      return route;
-    }
-
-    log(`probe: direct unavailable (${probeOffCampus ? 'off-campus' : probe.kind}${probe.error ? `/${probe.error}` : ''}, status ${probe.status}) — switching to VPN tunnel`);
-    if (cfg.tunnel.enabled) {
-      const ok = await tunnel.ensureReady(`probe:${probeOffCampus ? 'off-campus' : probe.kind}`);
-      if (ok) {
-        const route = tunnelRoute();
+      if (directUsable) {
+        const route = directRoute(curNic);
         routeCache = { at: Date.now(), route };
-        stats.routes.tunnel += 1;
-        stats.lastRoute = 'tunnel';
+        stats.routes[route.kind] += 1;
+        stats.lastRoute = route.kind;
+        log(`probe: direct usable via ${route.kind}${route.localAddress ? ` (${route.localAddress})` : ''} — status ${probe.status}`);
         return route;
       }
-    }
 
-    // 隧道也起不来：仍然直连（会被净化模块换成一句明确提示）
-    const route = directRoute(nic);
-    routeCache = { at: Date.now(), route };
-    stats.lastRoute = `${route.kind}(off-campus)`;
-    return route;
+      // 上游返回非校园认证页的 HTTP 5xx（如 Nginx 502/504）：说明校内网关已直连可达，
+      // 切勿误判为“不在校园网”去拉起 zju-connect，否则会导致隧道与直连反复横跳。
+      if (probe.serverError && !probeOffCampus) {
+        const route = directRoute(curNic);
+        const shortShift = Math.max(0, (curCfg.probe.cacheMs || 0) - 5_000);
+        routeCache = { at: Date.now() - shortShift, route };
+        stats.routes[route.kind] += 1;
+        stats.lastRoute = `${route.kind}(upstream-${probe.status})`;
+        log(`probe: upstream HTTP ${probe.status} via ${route.kind} — server reachable, skipping tunnel start`);
+        return route;
+      }
+
+      log(`probe: direct unavailable (${probeOffCampus ? 'off-campus' : probe.kind}${probe.error ? `/${probe.error}` : ''}, status ${probe.status}) — switching to VPN tunnel`);
+      if (curCfg.tunnel.enabled) {
+        const ok = await tunnel.ensureReady(`probe:${probeOffCampus ? 'off-campus' : probe.kind}`);
+        if (ok) {
+          const route = tunnelRoute();
+          routeCache = { at: Date.now(), route };
+          stats.routes.tunnel += 1;
+          stats.lastRoute = 'tunnel';
+          return route;
+        }
+      }
+
+      // 隧道也起不来：仍然直连（会被净化模块换成一句明确提示）
+      const route = directRoute(curNic);
+      routeCache = { at: Date.now(), route };
+      stats.lastRoute = `${route.kind}(off-campus)`;
+      return route;
+    })().finally(() => { routeResolveInflight = null; });
+    return routeResolveInflight;
   }
 
   function buildUpstreamHeaders(req, apiKeyOverride) {
@@ -703,6 +837,21 @@ function createGateway(options) {
       return sendJson(res, 200, { ...statusSnapshot(), lastRequest });
     }
 
+    if (pathname === '/quota' || pathname === '/v1/quota') {
+      const wantRefresh = parsed.searchParams.get('refresh') === '1'
+        || parsed.searchParams.get('refresh') === 'true'
+        || parsed.searchParams.get('force') === '1';
+      const includeDisabled = parsed.searchParams.get('all') !== '0';
+      if (wantRefresh) {
+        await quotaManager.refreshAll({ force: true, includeDisabled });
+      } else {
+        const snapBefore = quotaSnapshot();
+        if (snapBefore.summary.activeKeys > 0 && snapBefore.summary.knownKeys === 0 && (!cfg.quota || cfg.quota.enabled !== false)) {
+          await quotaManager.refreshAll({ force: false, includeDisabled });
+        }
+      }
+      return sendJson(res, 200, { ok: true, ...quotaSnapshot() });
+    }
     // PAC：只把校内域名指到浏览客户端，其余 DIRECT（不污染其它流量）
     // 校内 VPN 浏览客户端：由插件持有进程，双击入口只是调这几个端点。
     // 注意：与 API 隧道(11080/11081)完全独立——这里起的是 11090/11091 的另一个 zju-connect。
@@ -803,17 +952,23 @@ function createGateway(options) {
       if (!ready) return undefined;
     }
 
-    const limiter = rateLimit();
-    const waitStartedAt = Date.now();
-    const admitted = await limiter.acquire(abort.signal);
-    if (!admitted) return undefined;
-    if (Date.now() - waitStartedAt > 50) stats.paced += 1;
-
     const suffix = pathname.slice(3); // '/v1' 之后的部分，例如 '/chat/completions'
     const targetUrl = `${cfg.baseUrl}${suffix}${parsed.search}`;
-    // 无状态按优先级轮询：每次新请求总是从第 1 优先级开始，绝不记忆上次哪把 Key 额度用尽
+    const quotaEnabled = cfg.quota ? cfg.quota.enabled !== false : true;
+    const selection = quotaEnabled
+      ? quotaManager.selectCandidates(activeKeys, { getPacerState: pacerStateForKey })
+      : { candidates: activeKeys.slice(), skippedExhausted: [], strategy: 'priority', autoPriorityByReset: false, overflowOnRpm: false, allExhausted: false };
+    const candidates = selection.candidates.length > 0 ? selection.candidates : activeKeys;
+    if (quotaEnabled && selection.overflowOnRpm && candidates.length > 1) {
+      const baseOrder = quotaManager.selectCandidates(activeKeys, { overflowOnRpm: false });
+      if (baseOrder.candidates[0] && candidates[0] && baseOrder.candidates[0].id !== candidates[0].id) {
+        stats.rpmOverflows += 1;
+        ctx.rpmOverflowed = true;
+      }
+    }
     let apiKeyIndex = 0;
-    const currentApiEntry = () => activeKeys[apiKeyIndex];
+    let pacedKeyId = null;
+    const currentApiEntry = () => candidates[apiKeyIndex];
     const apiEntryDisplay = (entry) => (entry.label ? `#${entry.priority}(${entry.label})` : `#${entry.priority}`);
     const headers = buildUpstreamHeaders(req, currentApiEntry().apiKey);
     ctx.apiKeyPriority = currentApiEntry().priority;
@@ -871,6 +1026,7 @@ function createGateway(options) {
     let tunnelForced = false;
     let networkRetried = false;
     let tunnelRecovered = false;
+    const rateLimitedKeyIds = new Set();
 
     for (;;) {
       if (abort.signal.aborted) return undefined;
@@ -879,6 +1035,14 @@ function createGateway(options) {
         if (!ready) return undefined;
       }
       const activeEntry = currentApiEntry();
+      if (pacedKeyId !== activeEntry.id) {
+        const limiter = pacerForKey(activeEntry.id);
+        const waitStartedAt = Date.now();
+        const admitted = await limiter.acquire(abort.signal);
+        if (!admitted) return undefined;
+        if (Date.now() - waitStartedAt > 50) stats.paced += 1;
+        pacedKeyId = activeEntry.id;
+      }
       headers.authorization = `Bearer ${activeEntry.apiKey}`;
       ctx.apiKeyPriority = activeEntry.priority;
       ctx.apiKeyLabel = activeEntry.label || `#${activeEntry.priority}`;
@@ -988,8 +1152,11 @@ function createGateway(options) {
         // 严格仅当上游明确返回「账号额度/余额用尽」时按优先级切换下一把后端 API Key；
         // 其余任何错误（401 鉴权失败、普通 429 限流、400 参数错、403 无权限、5xx 等）均不切 Key。
         if (retryLib.isQuotaExhausted({ status, bodyText })) {
-          if (apiKeyIndex + 1 < activeKeys.length) {
-            const prevEntry = currentApiEntry();
+          const prevEntry = currentApiEntry();
+          if (quotaEnabled) {
+            quotaManager.markExhausted(prevEntry, { status, reason: 'upstream_quota_exhausted' });
+          }
+          if (apiKeyIndex + 1 < candidates.length) {
             apiKeyIndex += 1;
             const nextEntry = currentApiEntry();
             attempt429 = 0;
@@ -999,12 +1166,12 @@ function createGateway(options) {
             ctx.apiKeyFailovers = (ctx.apiKeyFailovers || 0) + 1;
             ctx.apiKeyPriority = nextEntry.priority;
             ctx.apiKeyLabel = nextEntry.label || `#${nextEntry.priority}`;
-            log(`api pool: ${apiEntryDisplay(prevEntry)} quota exhausted (HTTP ${status}) -> switching to ${apiEntryDisplay(nextEntry)} (${apiKeyIndex + 1}/${activeKeys.length})`);
+            log(`api pool: ${apiEntryDisplay(prevEntry)} quota exhausted (HTTP ${status}) -> switching to ${apiEntryDisplay(nextEntry)} (${apiKeyIndex + 1}/${candidates.length})`);
             continue;
           }
           stats.apiPoolExhausted += 1;
           ctx.apiPoolExhausted = true;
-          stats.lastError = `api pool exhausted: all ${activeKeys.length} API key(s) returned quota exhausted (HTTP ${status})`;
+          stats.lastError = `api pool exhausted: all ${candidates.length} API key(s) returned quota exhausted (HTTP ${status})`;
           log(stats.lastError);
           return forwardBuffered(res, status, upstreamRes.headers, buffer);
         }
@@ -1036,6 +1203,48 @@ function createGateway(options) {
           const capacity = retryLib.isCapacityFailure({ status, bodyText });
           if (capacity) {
             const hintMs = retryLib.parseRetryAfterMs({ headers: upstreamRes.headers, bodyText });
+            if (status === 429) {
+              const activeEntry = currentApiEntry();
+              const cooldownMs = hintMs !== undefined
+                ? Math.max(1_000, Math.min(60_000, hintMs))
+                : Math.max(2_000, Math.min(30_000, cfg.retry.hintlessBaseDelayMs || 10_000));
+              const activePacer = pacerForKey(activeEntry.id);
+              if (activePacer && typeof activePacer.markCooldown === 'function') {
+                activePacer.markCooldown(cooldownMs, 'upstream_429');
+              }
+              rateLimitedKeyIds.add(activeEntry.id);
+
+              // 429 非额度限流反馈闭环：开启 overflowOnRpm 时，仅在同一额度层级内切换至未冷却的空闲 Key 立即重试，
+              // 严守不跨层级提前动用临时额度；同层无空闲 Key 时回落至原倒计时重试逻辑。
+              if (quotaEnabled && selection.overflowOnRpm && candidates.length > 1) {
+                const curTier = quotaManager.tierOfKey(activeEntry, { strategy: selection.strategy });
+                let nextIdx = -1;
+                for (let i = 0; i < candidates.length; i += 1) {
+                  if (i === apiKeyIndex) continue;
+                  const cand = candidates[i];
+                  if (rateLimitedKeyIds.has(cand.id)) continue;
+                  if (quotaManager.tierOfKey(cand, { strategy: selection.strategy }) !== curTier) continue;
+                  const st = pacerStateForKey(cand.id);
+                  if (!st || !st.saturated) {
+                    nextIdx = i;
+                    break;
+                  }
+                }
+                if (nextIdx >= 0) {
+                  const prevEntry = activeEntry;
+                  apiKeyIndex = nextIdx;
+                  const nextEntry = currentApiEntry();
+                  attempt429 = 0;
+                  stats.rpmOverflows += 1;
+                  ctx.rpmOverflowed = true;
+                  ctx.rpmOverflowFrom429 = true;
+                  ctx.apiKeyPriority = nextEntry.priority;
+                  ctx.apiKeyLabel = nextEntry.label || `#${nextEntry.priority}`;
+                  log(`api pool: ${apiEntryDisplay(prevEntry)} upstream 429 cooldown (${cooldownMs}ms) -> same-tier overflow to ${apiEntryDisplay(nextEntry)}`);
+                  continue;
+                }
+              }
+            }
             if (hintMs !== undefined || cfg.retry.hintlessBackoff) {
               if (attempt429 < cfg.retry.maxRetries) {
                 attempt429 += 1;
@@ -1109,6 +1318,9 @@ function createGateway(options) {
           failovers: ctx.apiKeyFailovers || 0,
           at: new Date().toISOString(),
         };
+        if (stats.started && quotaEnabled && activeKeys.length > 1 && req.method === 'POST' && (!cfg.quota || cfg.quota.autoRefresh !== false)) {
+          quotaManager.triggerBackgroundRefresh(activeKeys);
+        }
         return undefined;
       }
 
@@ -1160,6 +1372,9 @@ function createGateway(options) {
           failovers: ctx.apiKeyFailovers || 0,
           at: new Date().toISOString(),
         };
+        if (stats.started && quotaEnabled && activeKeys.length > 1 && req.method === 'POST' && (!cfg.quota || cfg.quota.autoRefresh !== false)) {
+          quotaManager.triggerBackgroundRefresh(activeKeys);
+        }
       }
       if (bridgedToChat) {
         const bridgeHeaders = {
@@ -1194,11 +1409,16 @@ function createGateway(options) {
       apiPool: {
         total: Array.isArray(cfg.apiKeys) ? cfg.apiKeys.length : (activeKeys.length),
         active: activeKeys.length,
+        strategy: cfg.quota && cfg.quota.strategy === 'priority' ? 'priority' : 'daily_first',
+        autoPriorityByReset: Boolean(cfg.quota && cfg.quota.autoPriorityByReset),
+        overflowOnRpm: Boolean(cfg.quota && cfg.quota.overflowOnRpm),
         failovers: stats.apiKeyFailovers,
         exhausted: stats.apiPoolExhausted,
+        rpmOverflows: stats.rpmOverflows,
         lastUsed: lastApiKeyUsed,
       },
-      rateLimit: { rpm: cfg.rateLimit.rpm, windowMs: cfg.rateLimit.windowMs, admitted: pacer ? pacer.admitted() : 0, waiting: pacer ? pacer.waiting() : 0 },
+      rateLimit: aggregateRateLimit(activeKeys),
+      quota: quotaSnapshot(),
       sanitize: {
         enabled: cfg.sanitize.enabled,
         notice: cfg.sanitize.notice,
@@ -1230,6 +1450,7 @@ function createGateway(options) {
         responsesFallbacks: stats.responsesFallbacks,
         apiKeyFailovers: stats.apiKeyFailovers,
         apiPoolExhausted: stats.apiPoolExhausted,
+        rpmOverflows: stats.rpmOverflows,
         routes: stats.routes,
       },
       protocolBridge: {
@@ -1271,7 +1492,7 @@ function createGateway(options) {
         try { sendJson(res, 500, jsonError('gateway_error', `智小航网关内部错误：${stats.lastError}`)); } catch { /* ignore */ }
       })
       .finally(() => {
-        if (ctx.path === '/' || ctx.path.startsWith('/health')) return;
+        if (ctx.path === '/' || ctx.path.startsWith('/health') || ctx.path.startsWith('/quota')) return;
         ctx.ms = Date.now() - ctx.startedAt;
         delete ctx.startedAt;
         recordRequest(ctx);
@@ -1303,6 +1524,9 @@ function createGateway(options) {
   }
 
   function close() {
+    try { lifecycleAbort.abort(); } catch { /* ignore */ }
+    lifecycleAbort = new AbortController();
+    quotaManager.clear();
     if (!server) return;
     try { server.close(); } catch { /* ignore */ }
     server = null;
@@ -1314,11 +1538,14 @@ function createGateway(options) {
     listen,
     close,
     statusSnapshot,
+    quotaSnapshot,
+    refreshQuota: (opts) => quotaManager.refreshAll(opts),
+    quota: quotaManager,
     handle,
     stats,
     resolveRoute,
     resetAgents,
-    pacer: () => pacer,
+    pacer: (keyId) => rateLimit(keyId),
     setRouteCache: (value) => { routeCache = value; },
     clearModelCompatCache: () => { modelCompatMap.clear(); bridgedModels.clear(); lastBridge = null; },
   };

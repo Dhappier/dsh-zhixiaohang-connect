@@ -19,6 +19,14 @@
   ],
   "apiKeys": [],
 
+  "_多账号说明": [
+    "多账号（accounts）、模型白名单（models）和面板端口（panelPort）不写在这里。",
+    "它们由设置页「智小航」CRUD 后落在数据目录的 accounts.json：%APPDATA%\\dsh-zhixiaohang-connect\\accounts.json。",
+    "accounts.json 里每个账号可以带 providerId（例如 zxh / cxy-zxh）：它指向「设置 → 模型」里的那条提供商，",
+    "对话框下沿的额度条就靠它判断「现在用的是谁的号」；留空则该号不显示额度条。",
+    "这份 config.json 只在设置页没填对应字段时作为回退，用来迁移旧网关配置。"
+  ],
+
   "baseUrl": "https://token.nuaa.edu.cn/v1",
   "gatewayPort": 41930,
   "upstreamTimeoutMs": 600000,
@@ -26,6 +34,21 @@
   "rateLimit": {
     "rpm": 28,
     "windowMs": 60000
+  },
+
+  "_quota说明": [
+    "实时额度调度（上游网关 v1.8.0 起的 /v1/me 快照）。设置页的 quota* 字段是显式值，会覆盖这里的写法；",
+    "两种策略：daily_first = 先看每日周期额度（默认），priority = 只看临时 / 永久额度。",
+    "autoPriorityByReset = 按各号重置时间自动编排选号顺序；overflowOnRpm = 28 RPM 挤满时在同层分流到空闲号；",
+    "autoRefresh 只在同一个网关挂多把 Key（apiKeys）时才会真的去后台刷新 —— 一账号一网关时不会多打上游。"
+  ],
+  "quota": {
+    "enabled": true,
+    "strategy": "daily_first",
+    "autoPriorityByReset": false,
+    "overflowOnRpm": false,
+    "cacheMs": 60000,
+    "autoRefresh": true
   },
 
   "tunnel": {

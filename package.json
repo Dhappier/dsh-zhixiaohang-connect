@@ -1,19 +1,29 @@
 {
   "name": "dsh-zhixiaohang-connect",
-  "version": "0.6.0",
+  "version": "0.10.0",
   "displayName": "智小航 Connect",
-  "description": "在 DeepSeek Harness 里自带智小航（南航 token.nuaa.edu.cn）provider：进程内网关负责 28 RPM 排队、429 冷却重试、熔断、出站脱敏与校园网隧道，装完即用，不依赖其他应用。",
+  "description": "在 DeepSeek Harness 里自带智小航（南航 token.nuaa.edu.cn）provider：进程内网关负责 28 RPM 排队、429 冷却重试、熔断、出站脱敏与校园网隧道；左侧栏一页可增删账号、改昵称、换 Key、选模型，每个号各有一条独立限速队列，装完即用。",
   "type": "module",
   "main": "./dist/index.js",
+  "scripts": {
+    "test": "node test/control.test.mjs",
+    "check": "node scripts/check.mjs",
+    "check:installed": "node scripts/check.mjs --installed",
+    "sync": "node scripts/sync.mjs",
+    "verify": "node scripts/check.mjs && node test/control.test.mjs"
+  },
   "exports": {
     ".": "./dist/index.js",
     "./package.json": "./package.json",
-    "./cordis.patch.yml": "./cordis.patch.yml"
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./client": "./client.js"
   },
   "files": [
     "dist",
+    "scripts",
     "vendor",
     "bin",
+    "client.js",
     "cordis.patch.yml",
     "config.example.json",
     "README.md",
@@ -21,11 +31,16 @@
     "THIRD_PARTY_NOTICES.md"
   ],
   "engines": {
-    "node": "^22.19.0 || >=24.9.0"
+    "node": "^22.19.0 || >=24.9.0",
+    "dsh": ">=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"
   },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
     }
   },
   "keywords": [
@@ -44,7 +59,7 @@
     "@deepseek-ai/schemastery": "3.19.0"
   },
   "peerDependencies": {
-    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0"
+    "@deepseek-ai/dsh-llm": ">=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"
   },
   "peerDependenciesMeta": {
     "@deepseek-ai/dsh-llm": {

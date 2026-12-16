@@ -138,6 +138,20 @@ export class ZhixiaohangAdapter {
       : [];
   }
 
+  /**
+   * 运行期改白名单（面板「选模型」保存时调用）。
+   *
+   * 只动 allowlist 与缓存：底层 /v1/models 的请求地址、超时、单飞状态都不用碰。
+   * 清掉 cachedModels 是必须的，否则宿主还会拿到旧的过滤结果，
+   * 直到 TTL（默认 60 秒）过期才生效。
+   */
+  setModels(models) {
+    this.modelAllowlist = Array.isArray(models)
+      ? models.map((value) => String(value).trim()).filter((value) => value.length > 0)
+      : [];
+    this.cachedModels = null;
+  }
+
   providerInfo() {
     return { id: PROVIDER_ID, name: PROVIDER_NAME };
   }
